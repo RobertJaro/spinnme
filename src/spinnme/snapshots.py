@@ -395,6 +395,7 @@ class Snapshot(SphericalSynthesis):
         from .exports import EvaluationResult, expand_parameters, parameter_units
         from .grids import GridGeometry, support_mask
         from .progress import progress as track_progress
+        from .forward.psf import GEOMETRY_KEYS, psf_geometry, psf_pixels, psf_samples
         from .forward.spherical_synthesis import scale_spherical_forward_parameters, transform_spherical_parameters
         if isinstance(batch_size, (bool, np.bool_)) or not isinstance(batch_size, Integral) or batch_size < 1:
             raise ValueError("batch_size must be a positive integer.")
@@ -489,12 +490,21 @@ class Snapshot(SphericalSynthesis):
                 detector = g.get('detector_coords')
                 if detector is not None:
                     detector = detector[valid]
+                psf = None
+                if row.get('psf') is not None and point_coordinates is None:
+                    # Reproduce the training-time spatial PSF on the saved observing grid.
+                    offsets, weights = psf_samples(row['psf'])
+                    pixels, pixel_offset = psf_pixels(indices[valid], offsets)
+                    sub_samples = context.pixels(pixels, Rs_per_ds=self.Rs_per_ds, normalized_time=normalized_time,
+                                                 seconds_per_dt=self.seconds_per_dt, scan_times=time is None,
+                                                 pixel_offset=pixel_offset)
+                    psf = psf_geometry({key: g[key][valid] for key in GEOMETRY_KEYS}, sub_samples, weights, mu_limit)
                 synthesized = self.synthesize_observation(
                     g["coords"][valid], g["cartesian_to_spherical_transform"][valid], g["rtp_to_img_transform"][valid],
                     g["v_obs_los"][valid], instrument_id=instrument_id, wavelength_grid=grid,
                     image_p_angle=g['image_p_angle'][valid],
                     spectral_response_file=response_file, detector_coords=detector, pix=g["pix"][valid],
-                    batch_size=batch_size, progress=progress)
+                    batch_size=batch_size, progress=progress, psf=psf)
                 # Intrinsic parameters keep one meaning regardless of whether spectra
                 # were also requested. Instrument-corrected parameters are explicit.
                 for name, value in synthesized.items():

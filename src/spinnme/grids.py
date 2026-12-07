@@ -75,6 +75,9 @@ def prepare_grid(row, *, shape=None, bounds=None):
     probe = np.array([0., 1., 0.]), np.array([0., 0., 1.])
     px, py = wcs.world_to_pixel_values(*grid.wcs.pixel_to_world_values(*probe))
     origin, step = np.array([px[0], py[0]]), np.array([px[1]-px[0], py[2]-py[0]])
+    if not np.allclose(step, 1, atol=1e-6):
+        # The stored kernel is sampled in native pixels; a resampled grid yields unconvolved profiles.
+        row.pop('psf', None)
     y, x = np.indices(grid.data.shape)
     native_x = np.clip(np.rint(origin[0]+step[0]*x).astype(int), 0, original_shape[1]-1)
     native_y = np.clip(np.rint(origin[1]+step[1]*y).astype(int), 0, original_shape[0]-1)
@@ -123,13 +126,13 @@ class GridGeometry:
         self.distance = geometry.get('observer_distance', (self.map.dsun/self.map.rsun_meters).to_value(u.one))
         self.velocity = np.asarray(geometry.get('observer_velocity', observer_velocity_from_header(self.header)))
 
-    def pixels(self, indices, *, Rs_per_ds, normalized_time, seconds_per_dt, scan_times=True):
+    def pixels(self, indices, *, Rs_per_ds, normalized_time, seconds_per_dt, scan_times=True, pixel_offset=None):
         from .data.geometry import spherical_geometry_from_pixels
         row = self.row
         g = spherical_geometry_from_pixels(indices, row['shape'], self.wcs, self.lon, self.lat,
                                            self.angle, self.distance, self.velocity, Rs_per_ds, normalized_time,
                                            slit_pixel_world=row.get('slit_pixel_world'),
-                                           slit_geometry=row.get('slit_geometry'))
+                                           slit_geometry=row.get('slit_geometry'), pixel_offset=pixel_offset)
         y, x = np.divmod(indices, row['shape'][1])
         if scan_times and row.get('time_offsets_seconds') is not None:
             g['coords'][..., -1] += time_offsets(row)[y, x]/seconds_per_dt

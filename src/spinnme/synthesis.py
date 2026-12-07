@@ -4,6 +4,7 @@ import torch
 from astropy import units as u
 from tqdm import tqdm
 
+from spinnme.forward.psf import apply_psf
 from spinnme.forward.spherical_synthesis import (
     correct_spherical_limb_effects,
     field_free_forward_parameters,
@@ -39,7 +40,7 @@ class SphericalSynthesis:
                                continuum_weights=None, detector_coords=None,
                                spectral_response_file=None, pix=None,
                                batch_size=2 ** 13, progress=True,
-                               denormalize_stokes=False, image_p_angle=None):
+                               denormalize_stokes=False, image_p_angle=None, psf=None):
         """Evaluate a spherical inversion and synthesize observer-frame Stokes profiles.
 
         Geometry and velocities follow the identical transformation used during
@@ -48,6 +49,11 @@ class SphericalSynthesis:
         Wavelengths and response offsets are in meters; velocities are in m/s.
         mu is derived from rtp_to_img_transform. If supplied, it must agree with
         that projection; omit it to use the geometry directly.
+
+        ``psf`` optionally holds spatial-PSF sub-sample geometry from
+        ``spinnme.forward.psf.psf_geometry`` with K samples per coordinate. The
+        returned profiles are then the weighted sum over those samples, while the
+        returned parameters remain those at the coordinate itself.
         """
         instrument_id, forward_model = self._instrument(instrument_id)
         if batch_size < 1:
@@ -147,6 +153,21 @@ class SphericalSynthesis:
                        torch.isfinite(spectral_weights).all((-2, -1)) &
                        torch.isfinite(continuum_weights).all(-1))
         valid_indices = torch.nonzero(finite, as_tuple=False).flatten()
+        psf_count = 1
+        if psf is not None:
+            psf_count = np.shape(psf['weights'])[-1]
+            trailing = {'coords': (4,), 'cartesian_to_spherical_transform': (3, 3),
+                        'rtp_to_img_transform': (3, 3), 'v_obs_los': (1,), 'weights': ()}
+            psf = {key: torch.as_tensor(np.asarray(psf[key]), dtype=torch.float32).reshape(n_points, psf_count, *shape)
+                   for key, shape in trailing.items()}
+
+        def samples(key, value, index):
+            """Geometry rows of a batch, or their K PSF sub-samples."""
+            return (value[index] if psf is None else psf[key][index].flatten(0, 1)).to(self.device)
+
+        def per_sample(value):
+            return value if psf is None else value.repeat_interleave(psf_count, dim=0)
+
         collected = {}
 
         def append(name, value):
@@ -158,52 +179,55 @@ class SphericalSynthesis:
         vector_potential = bool(getattr(getattr(self.parameter_model, 'module', self.parameter_model), 'vector_potential', False))
         for start in iterator:
             index = valid_indices[start:start + batch_size]
-            batch_coords = coords[index].to(self.device)
+            batch_coords = samples('coords', coords, index)
+            batch_rtp2img = samples('rtp_to_img_transform', rtp2img, index)
+            batch_mu = batch_rtp2img[..., 2, 0:1]
+            batch_wavelength_grid = per_sample(wavelength_grid[index].to(self.device))
             if vector_potential:
                 batch_coords.requires_grad_(True)
             with torch.set_grad_enabled(vector_potential):
                 raw = self.parameter_model(batch_coords, instrument_id=instrument_id)
                 transformed = transform_spherical_parameters(
-                    raw, batch_coords, c2s[index].to(self.device), rtp2img[index].to(self.device),
+                    raw, batch_coords, samples('cartesian_to_spherical_transform', c2s, index), batch_rtp2img,
                     self.meters_per_ds, self.seconds_per_dt,
                 )
                 forward_params = scale_spherical_forward_parameters(
-                    raw, transformed, v_obs[index].to(self.device), self.gauss_per_dB,
+                    raw, transformed, samples('v_obs_los', v_obs, index), self.gauss_per_dB,
                     self.meters_per_ds, self.seconds_per_dt,
                 )
                 if image_p_angle is not None:
-                    forward_params['image_p_angle'] = image_p_angle[index].to(self.device)
+                    forward_params['image_p_angle'] = per_sample(image_p_angle[index].to(self.device))
                 if instrument_id in self.velocity_correction_models:
                     forward_params['vdop'] = forward_params['vdop'] + self.velocity_correction_models[
                         instrument_id](batch_coords[..., 3:4])
                 limb_correction = None
                 if instrument_id in self.limb_correction_models:
-                    limb_correction = self.limb_correction_models[instrument_id](mu[index].to(self.device))
+                    limb_correction = self.limb_correction_models[instrument_id](batch_mu)
                     forward_params = correct_spherical_limb_effects(forward_params, limb_correction)
 
                 response = {}
                 if spectral_response_file is not None:
                     response = forward_model.sample_response(spectral_response_file, detector_coords[index])
-                    response = {key: value.to(self.device) for key, value in response.items()}
+                    response = {key: per_sample(value.to(self.device)) for key, value in response.items()}
                 elif spectral_offsets is not None:
                     response = {
-                        'spectral_offsets': spectral_offsets[index].to(self.device),
-                        'spectral_weights': spectral_weights[index].to(self.device),
-                        'continuum_weights': continuum_weights[index].to(self.device),
+                        'spectral_offsets': per_sample(spectral_offsets[index].to(self.device)),
+                        'spectral_weights': per_sample(spectral_weights[index].to(self.device)),
+                        'continuum_weights': per_sample(continuum_weights[index].to(self.device)),
                     }
                 elif not acquisition_response and hasattr(self, 'module'):
                     response = self.module.default_spectral_response(
-                        instrument_id, len(index), wavelength_grid.shape[-1], device=self.device)
+                        instrument_id, len(batch_coords), wavelength_grid.shape[-1], device=self.device)
                 components = forward_model(
-                    **forward_params, mu=mu[index].to(self.device),
-                    wavelength_grid=wavelength_grid[index].to(self.device), **response,
+                    **forward_params, mu=batch_mu,
+                    wavelength_grid=batch_wavelength_grid, **response,
                 )
                 stokes = torch.stack(components, dim=-2)
                 if limb_correction is not None:
                     field_free_components = forward_model(
                         **field_free_forward_parameters(forward_params),
-                        mu=mu[index].to(self.device),
-                        wavelength_grid=wavelength_grid[index].to(self.device),
+                        mu=batch_mu,
+                        wavelength_grid=batch_wavelength_grid,
                         **response,
                     )
                     field_free_stokes = torch.stack(field_free_components, dim=-2)
@@ -212,6 +236,8 @@ class SphericalSynthesis:
                         field_free_stokes,
                         limb_correction['filling_factor'],
                     )
+                if psf is not None:
+                    stokes = apply_psf(stokes, psf['weights'][index].to(self.device))
                 artifact_correction = None
                 if instrument_id in self.artifact_correction_models:
                     artifact_correction = self.artifact_correction_models[instrument_id](
@@ -223,22 +249,23 @@ class SphericalSynthesis:
                 stokes = StokesLossModule(**self.stokes_loss_config).normalize_profile(stokes)
 
             append('_index', index)
+            # Parameters describe the coordinate itself: the first of its PSF sub-samples.
             for key, value in raw.items():
                 if value is not None:
-                    append(f'raw_{key}' if key in forward_params else key, value)
+                    append(f'raw_{key}' if key in forward_params else key, value[::psf_count])
             for key, value in forward_params.items():
-                append(key, value)
+                append(key, value[::psf_count])
             for key in ('b_rtp', 'b_img'):
-                append(key, transformed[key] * self.gauss_per_dB)
+                append(key, transformed[key][::psf_count] * self.gauss_per_dB)
             for key in ('v_rtp', 'v_img'):
-                append(key, transformed[key] * self.meters_per_ds / self.seconds_per_dt)
+                append(key, transformed[key][::psf_count] * self.meters_per_ds / self.seconds_per_dt)
             append('stokes', stokes)
             for name, component in zip(('I', 'Q', 'U', 'V'), stokes.unbind(dim=-2)):
                 append(name, component)
             if limb_correction is not None:
                 for key, value in limb_correction.items():
                     output_key = 'limb_filling_factor' if key == 'filling_factor' else key
-                    append(output_key, value)
+                    append(output_key, value[::psf_count])
             if artifact_correction is not None:
                 append('artifact_correction_params', artifact_correction['correction_params'])
                 if 'correction_gate' in artifact_correction:

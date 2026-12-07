@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Optional per-dataset spatial `psf` (kernel file or Gaussian): the model is
+  sampled at every kernel offset and the synthesized profiles are summed with
+  the kernel weights during training, validation and export.
+- Bundled Hinode SOT/SP and SDO/HMI kernels, selected with
+  `psf: {instrument: hinode|hmi, size: N}`.
+- `psf.jitter` moves the kernel sub-samples within their pixel on every training
+  read, with interpolated kernel weights, to super-sample the convolution.
+
 ## 0.1.0
 
 Initial public release of SPINNME for spherical neural Milne–Eddington inversions.

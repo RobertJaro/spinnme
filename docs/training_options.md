@@ -192,7 +192,7 @@ set the balance against the continuum/asinh-transformed Stokes MSE and should
 be assessed from fit residuals and physics metrics.
 
 For a divergence-free field throughout a shell, use
-`model.vector_potential: true` and `model.b_sinh_scale: null`. The model then
+`model.vector_potential: true`. The model then
 returns `B = curl(A)`, so divergence vanishes analytically up to derivative
 roundoff. No divergence penalty is needed. A force-free penalty is still a
 soft constraint, and its finite sampled loss must be inspected after training.

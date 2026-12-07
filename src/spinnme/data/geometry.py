@@ -17,13 +17,20 @@ from spinnme.data.fits import observer_velocity_from_header
 
 def spherical_geometry_from_pixels(pixel_index, image_shape, wcs, obs_lon, obs_lat,
                                    p_angle, observer_distance, observer_velocity,
-                                   Rs_per_ds, normalized_time, slit_pixel_world=None, slit_geometry=None):
+                                   Rs_per_ds, normalized_time, slit_pixel_world=None, slit_geometry=None,
+                                   pixel_offset=None):
     """Reconstruct a batch's surface geometry from pixel IDs and frame metadata.
 
     WCS supplies helioprojective angles. Analytic ray/sphere intersection avoids
-    constructing SunPy coordinate objects on every dataset read.
+    constructing SunPy coordinate objects on every dataset read. ``pixel_offset``
+    holds ``[dy, dx]`` per sample and displaces the sky position only (PSF
+    sub-samples); the observer and detector coordinate stay those of the pixel.
     """
     row, column = np.divmod(pixel_index, image_shape[1])
+    sky_row, sky_column = row, column
+    if pixel_offset is not None:
+        pixel_offset = np.asarray(pixel_offset, dtype=np.float64)
+        sky_row, sky_column = row + pixel_offset[..., 0], column + pixel_offset[..., 1]
     if slit_geometry is not None:
         obs_lon, obs_lat, p_angle, observer_distance, observer_velocity = (
             np.asarray(slit_geometry[key])[column] for key in
@@ -31,7 +38,7 @@ def spherical_geometry_from_pixels(pixel_index, image_shape, wcs, obs_lon, obs_l
     if slit_pixel_world is None and tuple(wcs.wcs.ctype) != ('HPLN-TAN', 'HPLT-TAN'):
         # Any valid solar WCS can use the SunPy coordinate path. TAN frames
         # retain the analytic ray/sphere fast path used by full-disk HMI.
-        world = wcs.pixel_to_world(column, row)
+        world = wcs.pixel_to_world(sky_column, sky_row)
         carrington = world.transform_to(frames.HeliographicCarrington)
         lon, lat = carrington.lon.to_value(u.rad), carrington.lat.to_value(u.rad)
         spherical = np.stack([np.ones_like(lon), np.pi/2-lat, lon], axis=-1)
@@ -48,10 +55,19 @@ def spherical_geometry_from_pixels(pixel_index, image_shape, wcs, obs_lon, obs_l
                 'cartesian_to_spherical_transform':c2s, 'rtp_to_img_transform':rtp2img,
                 'v_obs_los':(ray @ observer_velocity)[...,None], 'pix':pix}
     if slit_pixel_world is not None:
-        x0, y0, dx, dy = np.asarray(slit_pixel_world)[:, column]
-        tx, ty = (x0+dx*row)*u.arcsec.to(u.rad), (y0+dy*row)*u.arcsec.to(u.rad)
+        slits = np.asarray(slit_pixel_world)
+        if pixel_offset is None:
+            x0, y0, dx, dy = slits[:, column]
+        else:
+            # Slit steps can be irregular: interpolate (or extrapolate) between neighbouring slits.
+            if slits.shape[1] < 2:
+                raise ValueError('A spatial PSF across the scan direction requires at least two slits.')
+            lower = np.clip(np.floor(sky_column).astype(int), 0, slits.shape[1]-2)
+            fraction = sky_column-lower
+            x0, y0, dx, dy = slits[:, lower]*(1-fraction)+slits[:, lower+1]*fraction
+        tx, ty = (x0+dx*sky_row)*u.arcsec.to(u.rad), (y0+dy*sky_row)*u.arcsec.to(u.rad)
     else:
-        tx, ty = wcs.pixel_to_world_values(column, row)
+        tx, ty = wcs.pixel_to_world_values(sky_column, sky_row)
         tx = np.asarray(tx) * u.Unit(wcs.wcs.cunit[0]).to(u.rad)
         ty = np.asarray(ty) * u.Unit(wcs.wcs.cunit[1]).to(u.rad)
     dx, dy, dz = np.cos(ty) * np.sin(tx), np.sin(ty), np.cos(ty) * np.cos(tx)

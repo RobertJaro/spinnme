@@ -30,7 +30,7 @@ DATASET_KEYS = {'type', 'data_path', 'instrument_id', 'line_id', 'loss_weight', 
                 'wavelength_center', 'wavelength_grid', 'wavelength_unit', 'wavelength_grid_is_offsets',
                 'wavelength_hdu', 'wavelength_range', 'spatial_wcs_axes', 'observer', 'time_reference', 'time_scale',
                 'continuum_index', 'time_hdu', 'detector_shape', 'detector_origin', 'detector_step',
-                'mu_limit', 'pixel_mask', 'polarization_filter', 'noise',
+                'mu_limit', 'pixel_mask', 'polarization_filter', 'noise', 'psf',
                 'sample_idx', 'n_samples', 'first_n_samples',
                 'time_range', 'exclude_samples', 'exclude_times', 'transmission_profile_directory',
                 'resolution'}

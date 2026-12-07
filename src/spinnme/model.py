@@ -506,30 +506,18 @@ _CARRINGTON_RATE = 2 * math.pi / (25.38 * 86400)
 
 class _BaseMESphericalModel:
 
-    def __init__(self, vector_potential=False, b_sinh_scale=None, v_sinh_scale=None,
-                 source_function='independent', differential_rotation=True,
-                 seconds_per_dt=3600.0):
+    def __init__(self, vector_potential=False, source_function='independent',
+                 differential_rotation=True, seconds_per_dt=3600.0):
         if not isinstance(differential_rotation, bool):
             raise ValueError('differential_rotation must be a boolean.')
         if not math.isfinite(seconds_per_dt) or seconds_per_dt <= 0:
             raise ValueError('seconds_per_dt must be finite and positive.')
         self.differential_rotation = differential_rotation
         self.seconds_per_dt = float(seconds_per_dt)
-        if b_sinh_scale is not None and b_sinh_scale <= 0:
-            raise ValueError('b_sinh_scale must be positive or None.')
-        if v_sinh_scale is not None and v_sinh_scale <= 0:
-            raise ValueError('v_sinh_scale must be positive or None.')
-        if vector_potential and b_sinh_scale is not None:
-            raise ValueError(
-                'b_sinh_scale cannot be used with vector_potential because a nonlinear '
-                'post-curl mapping would no longer guarantee a divergence-free field.'
-            )
         if source_function not in ('independent', 'ratio'):
             raise ValueError('source_function must be independent or ratio.')
         self.source_function = source_function
         self.vector_potential = vector_potential
-        self.b_sinh_scale = b_sinh_scale
-        self.v_sinh_scale = v_sinh_scale
 
     def _encoder_coords(self, coords):
         """Map Carrington [x, y, z, t] to the differentially rotating frame.
@@ -564,16 +552,6 @@ class _BaseMESphericalModel:
         # updates across the ~1-100 range; the clamp bounds it at ~2.2e4.
         return torch.exp(raw.clamp(max=10.0))
 
-    def _scale_magnetic_vector(self, b):
-        if self.b_sinh_scale is None:
-            return b
-        return torch.sinh(b) * float(self.b_sinh_scale)
-
-    def _scale_velocity_vector(self, v):
-        if self.v_sinh_scale is None:
-            return v
-        return torch.sinh(v) * float(self.v_sinh_scale)
-
     def _decode_output(self, params, x):
         ratio_source = self.source_function == 'ratio'
         n_outputs = 10 if ratio_source else 11
@@ -595,14 +573,14 @@ class _BaseMESphericalModel:
             b_y = (dAx_dz - dAz_dx)[..., None]
             b_z = (dAy_dx - dAx_dy)[..., None]
         else:
-            b = self._scale_magnetic_vector(params[..., 0:3])
+            b = params[..., 0:3]
             b_x, b_y, b_z = b.split(1, dim=-1)
             a_jac_matrix = None
 
         b1 = torch.sigmoid(params[..., 5:6] if ratio_source else params[..., 6:7])
         b0 = 1 - b1 if ratio_source else torch.sigmoid(params[..., 5:6])
         velocity_start = 6 if ratio_source else 7
-        v = self._scale_velocity_vector(params[..., velocity_start:velocity_start + 3])
+        v = params[..., velocity_start:velocity_start + 3]
         output = {
             'b_x': b_x,
             'b_y': b_y,
@@ -665,12 +643,10 @@ class _LineAtmospheres:
 
 class MESphericalModel(MLPModel, _BaseMESphericalModel, _LineAtmospheres):
 
-    def __init__(self, vector_potential=False, b_sinh_scale=None,
-                 v_sinh_scale=None, source_function='independent', line_ids=None,
+    def __init__(self, vector_potential=False, source_function='independent', line_ids=None,
                  instrument_lines=None, differential_rotation=True, seconds_per_dt=3600.0, **kwargs):
         _BaseMESphericalModel.__init__(
             self, vector_potential=vector_potential,
-            b_sinh_scale=b_sinh_scale, v_sinh_scale=v_sinh_scale,
             source_function=source_function, differential_rotation=differential_rotation,
             seconds_per_dt=seconds_per_dt,
         )
@@ -686,12 +662,10 @@ class MESphericalModel(MLPModel, _BaseMESphericalModel, _LineAtmospheres):
 
 class MESphericalSirenModel(SirenModel, _BaseMESphericalModel, _LineAtmospheres):
 
-    def __init__(self, vector_potential=False, b_sinh_scale=None,
-                 v_sinh_scale=None, source_function='independent', line_ids=None,
+    def __init__(self, vector_potential=False, source_function='independent', line_ids=None,
                  instrument_lines=None, differential_rotation=True, seconds_per_dt=3600.0, **kwargs):
         _BaseMESphericalModel.__init__(
             self, vector_potential=vector_potential,
-            b_sinh_scale=b_sinh_scale, v_sinh_scale=v_sinh_scale,
             source_function=source_function, differential_rotation=differential_rotation,
             seconds_per_dt=seconds_per_dt,
         )

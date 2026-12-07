@@ -119,6 +119,8 @@ class SphericalDataModule(LightningDataModule):
                 raise ValueError(f'Validation sample_idx {sample_idx} exceeds {len(files)} files.')
             normalization = config.pop('stokes_normalization', stokes_normalization)
             config.pop('polarization_filter', None)
+            if isinstance(config.get('psf'), dict):
+                config['psf'].pop('jitter', None)  # validation keeps the pixel-centre kernel
             for selected in progress(files[sample_idx:sample_idx+1], desc='Loading validation data'):
                 dataset = cls(selected, ds_id='valid' if index == 0 else f'valid_{index:02d}', **common,
                              stokes_normalization=normalization, raster=True, **config)

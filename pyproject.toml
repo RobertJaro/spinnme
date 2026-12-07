@@ -47,7 +47,7 @@ spinnme = "spinnme.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-spinnme = ["configs/**/*.yaml", "instruments/**/*.yaml", "instruments/**/*.json"]
+spinnme = ["configs/**/*.yaml", "instruments/**/*.yaml", "instruments/**/*.json", "instruments/**/psf.fits"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

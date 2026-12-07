@@ -12,6 +12,7 @@ from spinnme.data.fits import observation_header, observation_times
 from spinnme.data.geometry import spherical_geometry_from_pixels
 from spinnme.data.polarization import polarization_selection
 from spinnme.data.segments import find_fits_files
+from spinnme.forward.psf import jitter_psf_samples, load_psf_kernel, psf_geometry, psf_pixels, psf_samples
 
 
 def _summarize_physics_coordinates(spherical_coords):
@@ -88,13 +89,25 @@ class SphericalDataset:
     def __init__(self, stokes, map_data, wavelength_config, ds_id, instrument_id, seconds_per_dt, Rs_per_ds, ref_time,
                  stokes_normalization, work_directory, mu_limit=1e-3,
                  pixel_mask=None, line_id="fe-i-6173", observation_metadata=None,
-                 polarization_filter=None, loss_weight=1.0, raster=False):
+                 polarization_filter=None, loss_weight=1.0, raster=False, psf=None):
         self.ds_id = ds_id
         self.line_id = line_id
         self.instrument_id = instrument_id
         self.loss_weight = float(loss_weight)
         if not np.isfinite(self.loss_weight) or self.loss_weight <= 0:
             raise ValueError("loss_weight must be finite and positive.")
+
+        # Optional spatial PSF: kernel offsets (in pixels) sampled around every observed pixel.
+        # ``jitter`` moves the offsets within their kernel cell on every read (training only).
+        self.psf_jitter = False
+        if isinstance(psf, dict) and 'jitter' in psf:
+            psf = dict(psf)
+            self.psf_jitter = psf.pop('jitter')
+            if not isinstance(self.psf_jitter, bool):
+                raise ValueError('psf.jitter must be true or false.')
+        self.psf_kernel = None if psf is None else load_psf_kernel(psf)
+        if self.psf_kernel is not None:
+            self.psf_offsets, self.psf_weights = psf_samples(self.psf_kernel)
 
         self.wavelength_config = wavelength_config  # lambda grid and reference wavelength
         self.stokes_normalization = float(stokes_normalization)
@@ -178,6 +191,8 @@ class SphericalDataset:
             'pix_convention': 'image' if self.detector_mapping is None else 'detector',
             'pix_axes': 'yx', 'pix_range': [-1, 1],
         }
+        if self.psf_kernel is not None:
+            self.observation['psf'] = self.psf_kernel.tolist()
         self.observation['geometry'] = {key: self.observation[key] for key in ('obs_lon', 'obs_lat', 'pAng', 'observer_distance', 'observer_velocity', 'normalized_time')}
         if 'pixel_time_offsets' in map_data:
             offsets = np.asarray(map_data['pixel_time_offsets'])
@@ -218,18 +233,35 @@ class SphericalDataset:
         pixel_index = pixel_index.astype(np.int64)
         out = {'stokes': torch.from_numpy(stokes),
                'sample_weight': torch.full((len(stokes), 1), self.loss_weight, dtype=torch.float32)}
-        geometry = spherical_geometry_from_pixels(
-            pixel_index, self.image_shape, self.wcs,
-            self.obs_lon.to_value(u.rad), self.obs_lat.to_value(u.rad),
-            self.pAng.to_value(u.rad), self.observer_distance, self.observer_velocity,
-            self.Rs_per_ds, self.normalized_time,
-            slit_pixel_world=getattr(self, 'slit_pixel_world', None),
-            slit_geometry=getattr(self, 'slit_geometry', None),
-        )
-        if time_offset is not None:
-            geometry['coords'][..., -1] += time_offset
+
+        def pixel_geometry(index, pixel_offset=None, offset=time_offset):
+            geometry = spherical_geometry_from_pixels(
+                index, self.image_shape, self.wcs,
+                self.obs_lon.to_value(u.rad), self.obs_lat.to_value(u.rad),
+                self.pAng.to_value(u.rad), self.observer_distance, self.observer_velocity,
+                self.Rs_per_ds, self.normalized_time,
+                slit_pixel_world=getattr(self, 'slit_pixel_world', None),
+                slit_geometry=getattr(self, 'slit_geometry', None), pixel_offset=pixel_offset,
+            )
+            if offset is not None:
+                geometry['coords'][..., -1] += offset
+            return geometry
+
+        geometry = pixel_geometry(pixel_index)
         valid = np.isfinite(stokes).all(axis=(-2, -1))
         valid &= np.isfinite(geometry['mu'][..., 0]) & (geometry['mu'][..., 0] >= self.mu_limit)
+        if self.psf_kernel is not None:
+            # The PSF acts on the scene at the pixel's own exposure time.
+            count = len(self.psf_weights)
+            offsets, weights = self.psf_offsets, self.psf_weights
+            if self.psf_jitter:
+                offsets, weights = jitter_psf_samples(self.psf_kernel, offsets, len(pixel_index),
+                                                      np.random.default_rng())
+            samples = pixel_geometry(*psf_pixels(pixel_index, offsets),
+                                     offset=None if time_offset is None else np.repeat(time_offset, count))
+            for key, value in psf_geometry(geometry, samples, weights, self.mu_limit).items():
+                value[~valid] = np.nan
+                out['psf_' + key] = torch.from_numpy(value.astype(np.float32))
         for key, value in geometry.items():
             value[~valid] = np.nan
             out[key] = torch.from_numpy(value.astype(np.float32))

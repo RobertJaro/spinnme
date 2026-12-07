@@ -8,7 +8,7 @@ The Milne–Eddington (ME) approximation uses an effective atmosphere with magne
 
 SPINNME represents one magnetic and velocity field on the modeled solar surface. Distinct `line_id` values give separate width, damping, opacity and source-function outputs; observations sharing a `line_id` share those atmosphere outputs too. Joint fitting assumes the same surface field can describe the lines/instruments at a given position/time. It does not resolve their different formation heights or sum multiple lines as blended opacity. See [custom instruments](custom.md).
 
-The bundled presets use differentiable spectral synthesis and a shared continuous network. They do not enforce a divergence-free field or a time-evolution equation. Default synthesis uses one magnetic ME component; the optional [limb correction](artifacts.md#other-optional-corrections) adds a magnetic/field-free mixture. Instrumental spectral response is integrated when configured; ordinary inversion does not automatically convolve spatial PSFs or integrate exposure windows.
+The bundled presets use differentiable spectral synthesis and a shared continuous network. They do not enforce a divergence-free field or a time-evolution equation. Default synthesis uses one magnetic ME component; the optional [limb correction](artifacts.md#other-optional-corrections) adds a magnetic/field-free mixture. Instrumental spectral response is integrated when configured; a spatial PSF is applied only when a dataset sets [`psf`](artifacts.md#spatial-point-spread-function), and exposure windows are not integrated.
 
 ## One acquisition, a raster or a time series
 

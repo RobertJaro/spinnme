@@ -35,6 +35,7 @@ from spinnme.training.physics_regularization import (
 )
 from spinnme.training.soap import SOAP
 from spinnme.forward.spectral_response import InstrumentSpectralResponse
+from spinnme.forward.psf import apply_psf, expand_psf_batch
 from spinnme.forward.spherical_synthesis import (
     correct_spherical_limb_effects,
     field_free_forward_parameters,
@@ -122,13 +123,6 @@ class MESphericalModule(LightningModule):
         # Resolved explicitly so snapshots record it.
         model_config.setdefault('differential_rotation', True)
         self.model_config = {'type': model_type, **copy.deepcopy(model_config)}
-        # Configuration scales are physical: gauss for B and km/s for velocity.
-        # Parameter models operate in the normalized dataset units.
-        if model_config.get('b_sinh_scale') is not None:
-            model_config['b_sinh_scale'] /= gauss_per_dB
-        if model_config.get('v_sinh_scale') is not None:
-            km_per_ds = Rs_per_ds * (1 * u.Rsun).to_value(u.km)
-            model_config['v_sinh_scale'] *= seconds_per_dt / km_per_ds
         normalized_profiles = (stokes_loss_config or {}).get('continuum_normalization', False)
         expected_source = 'ratio' if normalized_profiles else 'independent'
         model_config.setdefault('source_function', expected_source)
@@ -431,13 +425,15 @@ class MESphericalModule(LightningModule):
         if set_encoding_step is not None:
             set_encoding_step(int(self.global_step))
         instrument_ids = list(batch.keys())
+        # A spatial PSF replaces each pixel by its kernel sub-samples (K rows per pixel).
+        samples = {k: expand_psf_batch(batch[k])[0] for k in instrument_ids}
 
-        coords = torch.cat([batch[k]['coords'] for k in instrument_ids])
+        coords = torch.cat([samples[k]['coords'] for k in instrument_ids])
         cartesian_to_spherical_transform = torch.cat(
-            [batch[k]['cartesian_to_spherical_transform'] for k in instrument_ids])
-        rtp_to_img_transform = torch.cat([batch[k]['rtp_to_img_transform'] for k in instrument_ids])
-        v_obs_los = torch.cat([batch[k]['v_obs_los'] for k in instrument_ids])
-        ds_lengths = {k: batch[k]['coords'].shape[0] for k in instrument_ids}
+            [samples[k]['cartesian_to_spherical_transform'] for k in instrument_ids])
+        rtp_to_img_transform = torch.cat([samples[k]['rtp_to_img_transform'] for k in instrument_ids])
+        v_obs_los = torch.cat([samples[k]['v_obs_los'] for k in instrument_ids])
+        ds_lengths = {k: samples[k]['coords'].shape[0] for k in instrument_ids}
 
         # apply random shift to time coordinate
         if self._time_shift_enabled:
@@ -461,24 +457,25 @@ class MESphericalModule(LightningModule):
         instrument_losses = {}
         objective_inputs = {}
         for instrument_id, n_samples in ds_lengths.items():
-            ds_mu = batch[instrument_id]['rtp_to_img_transform'][..., 2, 0:1]
-            ds_wavelength_grid = batch[instrument_id]['wavelength_grid']
+            ds_samples = samples[instrument_id]
+            ds_mu = ds_samples['rtp_to_img_transform'][..., 2, 0:1]
+            ds_wavelength_grid = ds_samples['wavelength_grid']
             ds_stokes_true = batch[instrument_id]['stokes']
-            ds_spectral_response = self._get_spectral_response(batch[instrument_id], instrument_id)
+            ds_spectral_response = self._get_spectral_response(ds_samples, instrument_id)
 
             ds_forward_params = {
                 key: value[current_idx:current_idx + n_samples]
                 for key, value in forward_params.items()
             }
-            if 'image_p_angle' in batch[instrument_id]:
-                ds_forward_params['image_p_angle'] = batch[instrument_id]['image_p_angle']
+            if 'image_p_angle' in ds_samples:
+                ds_forward_params['image_p_angle'] = ds_samples['image_p_angle']
             if getattr(self.parameter_model, 'line_heads', None):
                 line_output = self.parameter_model(
                     coords[current_idx:current_idx + n_samples], instrument_id=instrument_id)
                 for key in ('vmac', 'damping', 'b0', 'b1', 'kl'):
                     ds_forward_params[key] = line_output[key]
             if instrument_id in self.velocity_correction_models:
-                time_coords = batch[instrument_id]['coords'][..., 3:4]
+                time_coords = ds_samples['coords'][..., 3:4]
                 ds_forward_params['vdop'] = ds_forward_params['vdop'] + \
                     self.velocity_correction_models[instrument_id](time_coords)
             limb_correction = None
@@ -494,6 +491,8 @@ class MESphericalModule(LightningModule):
                 ds_spectral_response,
                 None if limb_correction is None else limb_correction['filling_factor'],
             )
+            if 'psf_weights' in ds_samples:
+                ds_stokes_pred = apply_psf(ds_stokes_pred, ds_samples['psf_weights'])
             if instrument_id in self.artifact_correction_models:
                 if 'pix' not in batch[instrument_id]:
                     raise KeyError(
@@ -608,15 +607,21 @@ class MESphericalModule(LightningModule):
     @torch.enable_grad()
     def validation_step(self, batch, batch_nb):
         self._set_stokes_weights_step(int(self.global_step))
-        coords = batch['coords']
-        mu = batch['rtp_to_img_transform'][..., 2, 0:1]
+        # With a spatial PSF every pixel spans K sub-samples; its centre comes first.
+        samples, psf_count = expand_psf_batch(batch)
+
+        def center(value):
+            return value[::psf_count]
+
+        coords = samples['coords']
+        mu = samples['rtp_to_img_transform'][..., 2, 0:1]
         stokes_true = batch['stokes']
-        cartesian_to_spherical_transform = batch['cartesian_to_spherical_transform']
-        rtp_to_img_transform = batch['rtp_to_img_transform']
-        v_obs_los = batch['v_obs_los']
-        wavelength_grid = batch['wavelength_grid']
+        cartesian_to_spherical_transform = samples['cartesian_to_spherical_transform']
+        rtp_to_img_transform = samples['rtp_to_img_transform']
+        v_obs_los = samples['v_obs_los']
+        wavelength_grid = samples['wavelength_grid']
         instrument_id = batch['instrument_id']
-        spectral_response = self._get_spectral_response(batch, instrument_id)
+        spectral_response = self._get_spectral_response(samples, instrument_id)
 
         # forward step
         if self.parameter_model.vector_potential:
@@ -626,8 +631,8 @@ class MESphericalModule(LightningModule):
         transformed_output = self.transform_parameters(output, coords,
                                                        cartesian_to_spherical_transform, rtp_to_img_transform)
         forward_params = self.scale_parameters(output, transformed_output, v_obs_los)
-        if 'image_p_angle' in batch:
-            forward_params['image_p_angle'] = batch['image_p_angle']
+        if 'image_p_angle' in samples:
+            forward_params['image_p_angle'] = samples['image_p_angle']
 
         if instrument_id in self.limb_correction_models:
             limb_correction = self.limb_correction_models[instrument_id](mu)
@@ -650,6 +655,8 @@ class MESphericalModule(LightningModule):
             spectral_response,
             None if limb_correction is None else limb_correction['filling_factor'],
         )
+        if 'psf_weights' in samples:
+            stokes_pred = apply_psf(stokes_pred, samples['psf_weights'])
         if instrument_id in self.artifact_correction_models:
             if 'pix' not in batch:
                 raise KeyError(
@@ -682,19 +689,20 @@ class MESphericalModule(LightningModule):
                'objective': objective,
                'objective_valid': objective_valid,
                'stokes_true': stokes_true_normalized, 'stokes_pred': stokes_pred_normalized,
-               **forward_params,
-               'b_rtp': transformed_output['b_rtp'] * self.gauss_per_dB,
-               'v_rtp': transformed_output['v_rtp'] * self.meters_per_ds / self.seconds_per_dt,
-               'b_img': transformed_output['b_img'] * self.gauss_per_dB,
-               'v_img': transformed_output['v_img'] * self.meters_per_ds / self.seconds_per_dt,
-               'mu': mu, 'v_obs_los': v_obs_los,
-               'v_obs_correction': v_obs_correction,
+               # Parameter maps show the atmosphere at the pixel centre, before the PSF.
+               **{key: center(value) for key, value in forward_params.items()},
+               'b_rtp': center(transformed_output['b_rtp']) * self.gauss_per_dB,
+               'v_rtp': center(transformed_output['v_rtp']) * self.meters_per_ds / self.seconds_per_dt,
+               'b_img': center(transformed_output['b_img']) * self.gauss_per_dB,
+               'v_img': center(transformed_output['v_img']) * self.meters_per_ds / self.seconds_per_dt,
+               'mu': center(mu), 'v_obs_los': center(v_obs_los),
+               'v_obs_correction': center(v_obs_correction),
                }
         if limb_correction is not None:
-            res['c_b0'] = limb_correction['c_b0']
-            res['c_b1'] = limb_correction['c_b1']
-            res['c_vdop'] = limb_correction['c_vdop']
-            res['limb_filling_factor'] = limb_correction['filling_factor']
+            res['c_b0'] = center(limb_correction['c_b0'])
+            res['c_b1'] = center(limb_correction['c_b1'])
+            res['c_vdop'] = center(limb_correction['c_vdop'])
+            res['limb_filling_factor'] = center(limb_correction['filling_factor'])
         if artifact_correction is not None:
             res['artifact_correction_params'] = artifact_correction['correction_params']
             res['artifact_gate'] = artifact_correction['correction_gate']

@@ -81,13 +81,14 @@ Every dataset supplies `type`, `data_path` and `instrument_id`. Supported public
 | `mu_limit`, `pixel_mask` | Restrict the spatial samples used |
 | `stokes_normalization` | Divide observed intensity and polarization by this positive scale |
 | `loss_weight` | Relative per-profile loss weight for this dataset |
+| `psf` | Optional [spatial PSF](artifacts.md#spatial-point-spread-function) kernel applied to the synthesized profiles |
 | `polarization_filter` | Optional polarized-profile selection; only the selected profiles of that entry are trained on |
 
 `instrument_id` connects a dataset to its forward model. Acquisitions sharing an ID must use the same line center, wavelength count and Stokes normalization; their wavelength positions may differ. Distinct instrument IDs may have different spectral layouts. `line_id` identifies the atomic line and controls whether line atmosphere parameters are shared.
 
 ## Training and model settings
 
-Use [training options](training_options.md) for budgets, learning rates, optimizers, batching, model size, normalization and sampling recipes. Magnetic-field and velocity outputs are linear by default in all bundled run configurations. Optional `model.b_sinh_scale` and `model.v_sinh_scale` enable sinh output scaling in gauss and km/s; omit them or set them to `null` to keep outputs linear.
+Use [training options](training_options.md) for budgets, learning rates, optimizers, batching, model size, normalization and sampling recipes.
 
 `data.ref_time` sets the time origin; leave it `null` to use the earliest selected observation. `seconds_per_dt`, `Rs_per_ds` and `gauss_per_dB` define the time, length and field scales. Keep these settings consistent when comparing runs or resuming training.
 

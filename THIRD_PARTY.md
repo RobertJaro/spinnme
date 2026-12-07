@@ -16,5 +16,14 @@ training and numerical diagnostics. Upstream sources:
 - https://github.com/jiaweizzhao/GaLore
 - https://github.com/pytorch/pytorch
 
+`src/spinnme/instruments/hinode/psf.fits` is the Hinode SOT/SP point-spread
+function `hinode_psf.0.16-df.fits` from Andrés Asensio Ramos' pcaDeconvolution
+(MIT, notice in `licenses/pcaDeconvolution-MIT.txt`), with unchanged data:
+
+- https://github.com/aasensio/pcaDeconvolution
+
+`src/spinnme/instruments/hmi/psf.fits` is computed by SPINNME from the analytic
+SDO/HMI point-spread function published by Norton et al. (2025, arXiv:2511.13348).
+
 Data downloaded from mission archives are not included in the distribution.
 Follow the relevant mission's acknowledgement, citation and data-use guidance.
