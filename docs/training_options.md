@@ -30,7 +30,6 @@ Both default to zero weight decay. To change it, use, for example, `optimizer_co
 ```yaml
 data:
   batch_size: 4096
-  dataset_batch_size: 512
   num_workers: 4
   prefetch_factor: 2
   persistent_workers: true
@@ -40,9 +39,9 @@ training:
   accumulate_grad_batches: 1
 ```
 
-`batch_size` requests profiles per training batch on each device; `dataset_batch_size` is the chunk drawn from one acquisition. Require a positive multiple of the chunk size, or of `dataset_batch_size × number of training entries` when balancing entries. Short final batches are retained.
+`batch_size` is the number of profiles per training batch on each device. Preparation shuffles every frame once and interleaves all frames along time on disk, so each batch is one contiguous slice that sweeps across all acquisition times, one profile per time. Every time contributes equally; frames with fewer valid profiles repeat rows. An epoch visits every stored batch once in random order; the final batch may be shorter. With several instruments, each contributes a fixed share of the batch proportional to its stored profile count.
 
-Reduce batch size for less device memory use. `accumulate_grad_batches: 4` combines four batches per optimizer update; keep this fixed in step-budget comparisons. More `num_workers` can improve training throughput. `num_dataset_workers` defaults to 8 and prepares up to 8 acquisitions concurrently: reading Stokes data, computing geometry, normalizing/filtering and writing caches. `num_workers` separately controls training/validation DataLoader workers; runnable configurations and notebooks use at least 4. Batch sizes, worker count, prefetching, persistent workers, memory pinning and balancing apply to cached data without rebuilding. `prefetch_factor` is the number of batches queued per worker; it must be positive. Preparation concurrency is capped by the number of acquisitions; reduce it when RAM is limited. Workers use `spawn` to avoid inheriting background-thread locks from W&B, Torch or Zarr. Set both counts to `0` when debugging. When calling `run()` from a Python script with workers enabled, put the call inside `if __name__ == "__main__":`. Notebook examples use package-defined datasets with 4 loader workers.
+Reduce batch size for less device memory use. `accumulate_grad_batches: 4` combines four batches per optimizer update; keep this fixed in step-budget comparisons. More `num_workers` can improve training throughput. `num_dataset_workers` defaults to 8 and prepares up to 8 acquisitions concurrently: reading Stokes data, computing geometry, normalizing/filtering and writing caches. `num_workers` separately controls training/validation DataLoader workers; runnable configurations and notebooks use at least 4. Batch size, worker count, prefetching, persistent workers and memory pinning apply to cached data without rebuilding. `prefetch_factor` is the number of batches queued per worker; it must be positive. Preparation concurrency is capped by the number of acquisitions; reduce it when RAM is limited. Workers use `spawn` to avoid inheriting background-thread locks from W&B or Torch. Set both counts to `0` when debugging. When calling `run()` from a Python script with workers enabled, put the call inside `if __name__ == "__main__":`. Notebook examples use package-defined datasets with 4 loader workers.
 
 By default, Lightning detects an available GPU accelerator and uses its available devices; CPU is the fallback. YAML `training.devices` can restrict that selection. `--device cpu` optionally forces one CPU device. For a specific multi-GPU selection, set `training.accelerator: gpu` and `training.devices: [0, 1]`.
 
@@ -71,24 +70,19 @@ model:
   n_layers: 4
   activation: swish
   encoding_config:
-    type: fourier
-    num_frequencies: [8, 8, 8, 4]
-    max_frequencies: [4096, 4096, 4096, 4]
+    type: positional_isotropic
+    num_frequencies: [256, 32]
+    min_frequencies: [0, 0]
+    max_frequencies: [12, 4]
 ```
 
-Fourier lists follow `[x, y, z, time]` in normalized coordinates. Assess higher frequencies against spatial resolution, cadence and noise. Other MLP encodings are `identity`, `gaussian` and `positional_isotropic`.
-
-The default spatial maximum is `2^12 = 4096`. For `positional_isotropic`, use
-`max_frequencies: [12, 4]` for that spatial maximum and a temporal exponent of 4;
-its bounds are exponents rather than direct frequency factors.
+Frequency lists hold one entry for space, then one for time, in normalized coordinates. The bounds are base-two exponents: `max_frequencies: [12, 4]` gives a spatial maximum of `2^12 = 4096` and a temporal exponent of 4. Assess higher frequencies against spatial resolution, cadence and noise. Other MLP encodings are `hash_grid` and `identity`.
 
 Coordinates are Carrington-frame x/y/z on the solar sphere, in solar radii divided by `data.Rs_per_ds`; time is seconds from `data.ref_time` divided by `data.seconds_per_dt`. With `Rs_per_ds: 1` and `seconds_per_dt: 3600`, one spatial unit is a solar radius and one time unit is an hour. These internal coordinates support spherical inversion; they do not select a Cartesian inversion mode. Changing these scales also changes the physical meaning of encoding settings.
 
 | Representation | Scale controls |
 | --- | --- |
 | `identity` | Uses normalized coordinates directly |
-| `fourier` | `min_frequency` / `max_frequencies` are direct frequency factors; phases include π |
-| `gaussian` | `scale` sets the fixed random projection bandwidth per normalized coordinate; phases include 2π |
 | `positional_isotropic` | Spatial directions with separate space/time blocks; `min_frequencies` / `max_frequencies` are base-two exponents, with π in the phases |
 | SIREN | `input_omegas` scales normalized coordinates before the learned first layer; `hidden_omega_0` scales hidden sine layers |
 
@@ -152,28 +146,6 @@ training:
 ```
 
 `mean` averages over wavelengths; the default `sum` adds them. Without instrument weights, effective profile counts determine the mixture. Each dataset's `loss_weight` supplies relative per-profile weighting.
-
-## Oversample polarized profiles
-
-Uniform sampling is the default. In the HMI preset, replace the training entries with the two pools below, retaining its validation and instrument sections:
-
-```yaml
-data:
-  balance_train_configs: true
-  batch_size: 8192
-  dataset_batch_size: 512
-  train_configs:
-    - &hmi
-      type: hmi
-      data_path: ./data/hmi/stokes/*.fits
-      transmission_profile_directory: ./data/hmi/transmission
-      instrument_id: HMI
-      stokes_normalization: 50000.0
-    - <<: *hmi
-      polarization_filter: {smoothing_sigma: 5, fraction: 0.1, radius_limit: 0.95}
-```
-
-Half the batch comes from each entry. The second selects stronger polarization using a smoothed score; selected Stokes profiles stay unchanged. HMI selection requires native-resolution images. Compare oversampling as a separate experiment.
 
 ## Profile or compile a run
 

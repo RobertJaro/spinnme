@@ -21,8 +21,7 @@ data:
   num_workers: 4
   num_dataset_workers: 16
   batch_size: 8192
-  dataset_batch_size: 512
-  seconds_per_dt: 36000
+  seconds_per_dt: 3600
   gauss_per_dB: 1000
   valid_config:
   - type: hinode
@@ -76,9 +75,9 @@ model:
   activation: swish
   encoding_config:
     type: positional_isotropic
-    num_frequencies: [256, 32]
-    min_frequencies: [0, 0]
-    max_frequencies: [12, 4]
+    num_frequencies: [512, 32]
+    min_frequencies: [0, -1.5]
+    max_frequencies: [12, 4.5]
     include_input: false
 training:
   plot_validation: true

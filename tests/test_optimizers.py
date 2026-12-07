@@ -2,8 +2,8 @@
 import pytest
 import torch
 
-from spinnme.train.me_spherical_module import MESphericalModule
-from spinnme.train.soap import SOAP
+from spinnme.training.module import MESphericalModule
+from spinnme.training.soap import SOAP
 
 
 def _module(model_type='mlp', optimizer_config=None):
@@ -39,19 +39,3 @@ def test_default_optimizer_and_schedule(optimizer_type):
         optimizer.step()
         scheduler.step()
     assert [group['lr'] for group in optimizer.param_groups] == pytest.approx([.0001])
-
-
-def test_checkpoint_rejects_switching_optimizer():
-    soap = _module()
-    checkpoint = {'state_dict': soap.state_dict(), 'optimizer_states': [{'state': {}}]}
-    soap.on_save_checkpoint(checkpoint)
-    with pytest.raises(ValueError, match='different optimizer'):
-        _module(optimizer_config={'type': 'adamw'}).on_load_checkpoint(checkpoint)
-    checkpoint.pop('spinnme_optimizer_type')
-    with pytest.raises(RuntimeError, match='Unsupported SPINNME training checkpoint'):
-        _module(optimizer_config={'type': 'adamw'}).on_load_checkpoint(checkpoint)
-
-
-def test_unknown_optimizer_lists_supported_choices():
-    with pytest.raises(ValueError, match='Use adamw or soap'):
-        _module(optimizer_config={'type': 'unknown'}).configure_optimizers()

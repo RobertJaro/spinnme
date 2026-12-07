@@ -53,14 +53,14 @@ spinnme export runs/my-inversion/inversion.pme --all-observations --output resul
 
 The default export writes separate FITS files for the three spherical magnetic components. See [exports](exports.md) for other parameters and formats.
 
-Resume the same run explicitly. To extend it, increase `training.max_steps` in your YAML first:
+Running again with the same `--run_path` continues from `last.ckpt`. To extend a finished run, increase `training.max_steps` in your YAML first:
 
 ```bash
 spinnme run --config inversion.yaml --data_path ./data/hmi \
-  --run_path ./runs/my-inversion --resume
+  --run_path ./runs/my-inversion
 ```
 
-Resume requires `last.ckpt` and `resolved.yaml`. Keep the data, model, instrument, loss, normalization, optimizer settings consistent. Use a new output directory when changing the scientific setup. A `.pme` snapshot cannot replace a training checkpoint.
+Continuing requires `last.ckpt` and `resolved.yaml`. Keep the data, model, instrument, loss, normalization, optimizer settings consistent. Use a new output directory when changing the scientific setup. A `.pme` snapshot cannot replace a training checkpoint.
 
 Retain `resolved.yaml`, the manifest, inputs and calibration to repeat a setup. Loading a snapshot reuses its fitted weights. A fresh fit has stochastic initialization and sampling; identical settings do not promise identical maps, nor does resume guarantee bitwise equality across software/hardware. Optimization variability is only one source of uncertainty.
 

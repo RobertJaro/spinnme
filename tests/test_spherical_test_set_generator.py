@@ -4,7 +4,7 @@ from astropy import units as u
 from astropy.coordinates import SkyCoord
 from sunpy.coordinates import frames
 
-from spinnme.data.create_spherical_test_set import (
+from spinnme.synthetic.test_set import (
     SphericalTestSetGenerator,
     disk_center_doppler_to_radial_velocity,
     image_frame_inclination,

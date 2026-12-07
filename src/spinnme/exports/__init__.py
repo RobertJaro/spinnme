@@ -117,8 +117,8 @@ class EvaluationResult:
         conventions = self.metadata.get('conventions', {})
         if 'version' in conventions:
             spatial['HIERARCH SPINNME CONVENTIONS'] = conventions['version']
-        if name == 'azimuth':
-            spatial['HISTORY'] = conventions.get('azimuth', 'Legacy image azimuth; see provenance')
+        if name == 'azimuth' and 'azimuth' in conventions:
+            spatial['HISTORY'] = conventions['azimuth']
         if "geometry_time" in self.metadata:
             spatial["HIERARCH SPINNME GEOMETRY_TIME"] = self.metadata["geometry_time"]
         if "model_time" in self.metadata:

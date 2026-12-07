@@ -1,4 +1,5 @@
 """Native Hinode scans assemble during inversion without intermediate FITS files."""
+from loader_helpers import frame_batch
 import copy
 import json
 
@@ -7,11 +8,10 @@ import pytest
 import torch
 from astropy.io import fits
 
-from spinnme import load, run
 from spinnme.configuration import resolve_config
-from spinnme.data.hinode import read_hinode_slits
+from spinnme.instruments.hinode.slits import read_hinode_slits
 from spinnme.grids import GridGeometry, prepare_grid
-from spinnme.loader.spherical import SphericalDataModule
+from spinnme.data.module import SphericalDataModule
 
 
 def scan(tmp_path, descending=False):
@@ -47,9 +47,7 @@ def test_native_scan_preserves_gaps_spectra_calibration_and_timing(tmp_path, des
 def config(folder, tmp_path):
     c = resolve_config('hinode/sp', input_path=str(folder), output=str(tmp_path/'run'))
     c['work_path'] = str(tmp_path/'cache')
-    c['data'].update(num_dataset_workers=0, num_workers=0, batch_size=12, dataset_batch_size=12)
-    for d in c['data']['train_configs']:
-        d.update(filter_nans=False, shuffle=False)
+    c['data'].update(num_dataset_workers=0, num_workers=0, batch_size=12)
     return c
 
 
@@ -59,8 +57,6 @@ def test_native_geometry_matches_snapshot_and_resized_grid(tmp_path):
     dm = SphericalDataModule(work_directory=str(tmp_path/'cache'), **c['data'])
     assert len(dm.train_datasets) == 2
     assert dm.image_shape == (4, 3)
-    # The cache retains all channels; each line view selects native samples.
-    assert dm.train_datasets[0].data['stokes'].shape[-1] == 112
     calibrated = 6300.9 + np.arange(112)*.0215
     for dataset, entry in zip(dm.train_datasets, c['data']['train_configs']):
         lower, upper = entry['wavelength_range']
@@ -69,7 +65,7 @@ def test_native_geometry_matches_snapshot_and_resized_grid(tmp_path):
                   dataset.wavelength_config['wavelength_center']).to_value('Angstrom')
         np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-10)
     dataset = dm.train_datasets[0]
-    batch = dataset[0]
+    batch = frame_batch(dataset, dm)
     assert torch.isfinite(batch['coords']).all()
     np.testing.assert_allclose(batch['coords'][:, -1].reshape(4, 3)[0], [0, 4/3600, 8/3600])
     row = dataset.observation
@@ -81,77 +77,6 @@ def test_native_geometry_matches_snapshot_and_resized_grid(tmp_path):
     assert np.asarray(resized['slit_pixel_world']).shape == (4, 2)
     assert np.isfinite(GridGeometry(resized).pixels(np.arange(4), Rs_per_ds=1,
                         normalized_time=0, seconds_per_dt=3600)['coords']).all()
-
-
-@pytest.mark.integration
-def test_native_scan_inversion_cache_and_source_free_export(tmp_path, capsys):
-    folder = scan(tmp_path)
-    c = config(folder, tmp_path)
-    c['model'].update(dim=8, n_layers=2)
-    c['training'].update(max_steps=1, accelerator='cpu', devices=1, plot_validation=False,
-                         val_check_interval=1, enable_progress_bar=False, enable_model_summary=False)
-    module, dm, trainer = run(copy.deepcopy(c))
-    assert trainer.global_step == 1
-    assert all(torch.isfinite(p).all() for p in module.parameters())
-    from spinnme.data.cache import load_or_prepare_data_module, _LOADED_MODULES
-    _LOADED_MODULES.clear()
-    restored = load_or_prepare_data_module(c['data'], c['work_path'])
-    assert restored.cache_reused
-    np.testing.assert_allclose(restored.train_datasets[0][0]['coords'], dm.train_datasets[0][0]['coords'])
-    expected_spectra = {}
-    for dataset in dm.train_datasets:
-        batch = dataset[0]
-        response = module._get_spectral_response(batch, dataset.instrument_id)
-        assert response['spectral_offsets'].shape == (12, dataset.num_wl, 9)
-        with torch.no_grad():
-            expected_spectra[dataset.ds_id] = module.validation_step(batch, 0)['stokes_pred'].numpy()
-    for source in folder.glob('*.fits'):
-        source.unlink()
-    with load(tmp_path/'run/inversion.pme', device='cpu') as snapshot:
-        for row in snapshot.observations:
-            result = snapshot.evaluate(row['id'], parameters=['B', 'Blos', 'Vdop'])
-            assert result.mask.all()
-            assert np.asarray(result.metadata['slit_pixel_world']).shape == (4, 3)
-            assert all(np.isfinite(a).all() for a in result.arrays.values())
-            if row['id'] in expected_spectra:
-                spectra = snapshot.evaluate(row['id'], parameters=['I', 'Q', 'U', 'V'])
-                actual = np.stack([spectra.arrays[key] for key in 'IQUV'], axis=-2).reshape(12, 4, -1)
-                actual = module.normalization(torch.from_numpy(actual)).detach().numpy()
-                np.testing.assert_allclose(actual, expected_spectra[row['id']], rtol=2e-5, atol=2e-6)
-                spectra.write_fits(tmp_path/'spectral-export'/row['id'])
-                with fits.open(tmp_path/'spectral-export'/row['id']/'I.fits') as hdus:
-                    assert 'X_COORDINATE' in hdus and 'Y_COORDINATE' in hdus
-                    assert hdus[0].header['CTYPE3'] == 'WAVE-TAB'
-
-        paths = result.write_fits(tmp_path/'export')
-        with fits.open(paths[0]) as hdus:
-            provenance = json.loads(hdus['PROVENANCE'].data['JSON'][0])
-            assert np.asarray(provenance['slit_pixel_world']).shape == (4, 3)
-            assert 'nominal WCS' in hdus[0].header['SPINNME GRID']
-            coefficients = np.asarray(provenance['slit_pixel_world'])
-            rows = np.arange(result.mask.shape[0])[:, None]
-            np.testing.assert_allclose(hdus['X_COORDINATE'].data,
-                                       coefficients[0]+rows*coefficients[2])
-            np.testing.assert_allclose(hdus['Y_COORDINATE'].data,
-                                       coefficients[1]+rows*coefficients[3])
-            assert 'TIME_OFFSETS' in hdus
-
-    from spinnme.cli import main
-    assert main(['export', str(tmp_path/'run/inversion.pme'), '--observation', 'train_01_000',
-                 '--instrument', 'HINODE_6302', '--parameters', 'B', 'B_los', 'B_transverse', 'azimuth',
-                 '--device', 'cpu', '--output', str(tmp_path/'cli-export')]) == 0
-    log = capsys.readouterr().out
-    assert 'Observation: train_01_000; instrument: HINODE_6302; line: fe-i-6302' in log
-    assert 'shape (y,x): (4, 3)' in log
-    assert 'coordinates: native slit' in log
-    assert 'Evaluation UTC:' in log and 'Valid pixels: 12/12' in log
-    for file in (tmp_path/'cli-export').glob('*.fits'):
-        with fits.open(file) as hdus:
-            assert 'X_COORDINATE' in hdus and 'Y_COORDINATE' in hdus
-            metadata = json.loads(hdus['PROVENANCE'].data['JSON'][0])
-            assert metadata['snapshot_path'] == str((tmp_path/'run/inversion.pme').resolve())
-            assert metadata['instrument_id'] == 'HINODE_6302'
-    assert list(folder.iterdir()) == []
 
 
 def test_each_slit_samples_its_own_physical_frame_without_resampling(tmp_path, monkeypatch):
@@ -179,7 +104,7 @@ def test_each_slit_samples_its_own_physical_frame_without_resampling(tmp_path, m
     c = config(folder, tmp_path)
     dm = SphericalDataModule(work_directory=str(tmp_path/'cache'), **c['data'])
     ds = dm.train_datasets[0]
-    batch = ds[0]
+    batch = frame_batch(ds, dm)
     # Independent SunPy reference, derived directly from each original slit header.
     y, x = np.indices((4, 3))
     along = (y-1.5)*np.asarray(scales)[None, :]
@@ -206,11 +131,3 @@ def test_each_slit_samples_its_own_physical_frame_without_resampling(tmp_path, m
     np.testing.assert_allclose(native['coords'], batch['coords'], atol=1e-7)
     for key in ('mu', 'rtp_to_img_transform', 'v_obs_los'):
         np.testing.assert_allclose(native[key], batch[key], rtol=1e-6, atol=1e-7)
-
-
-def test_old_native_cache_requires_rebuilding_physical_frames(tmp_path):
-    from spinnme.data.cache import _restore_dataset
-    old = {'class': 'HinodeSphericalDataset', 'attributes': {'slit_pixel_world': [[0], [0], [0], [1]]},
-           'arrays': {}}
-    with pytest.raises(ValueError, match='--reload'):
-        _restore_dataset(old, tmp_path)

@@ -42,14 +42,15 @@ spinnme run --config generic/stokes_cube --input './data/custom/*.fits' --run_pa
 
 Keep quoted globs so SPINNME receives the complete input selection. Relative paths are resolved from the directory where you run the commands. `--input` replaces the first training dataset and the validation input; additional datasets are configured in YAML.
 
-An existing cache is trusted and reused without scanning source files or checking stored chunks, shapes or preparation settings. Reruns in the same Python process reuse an already loaded datamodule while it remains in memory. Use `--reload` or a fresh work directory after changing inputs or preparation settings, or to replace a damaged cache. Older caches are loaded directly without their recorded file checks.
-New caches store each full-spectrum observation once. Training lines and validation select wavelengths, masks and normalization from that shared store. Zarr chunks target 1 MiB to bound decompression for small training batches. Native pixel IDs, slit coordinates and acquisition times are retained. Validation reads storage sequentially and restores native image order for maps.
+An existing cache is trusted and reused without scanning source files or checking stored arrays, shapes or preparation settings. Reruns in the same Python process reuse an already loaded datamodule while it remains in memory. Use `--reload` or a fresh work directory after changing inputs or preparation settings, or to replace a damaged cache. Caches written with an earlier store layout must be rebuilt with `--reload`.
 
-Loader settings (`batch_size`, `dataset_batch_size`, `num_workers`, `prefetch_factor`, `persistent_workers`, `pin_memory`, `balance_train_configs`) apply from the current config on every reload. Changing them requires no preparation. Scientific selections and normalization still require `--reload`.
+Preparation writes one uncompressed profile store per instrument: each frame's valid profiles are shuffled once, all frames are padded to equal length by repeating rows and interleaved along time in a fixed random frame order, and the rows are stored with their native pixel index. Training reads fixed contiguous slices of that store; geometry is recomputed per batch from the pixel index and frame metadata. Each validation frame is stored in native image order.
+
+Loader settings (`batch_size`, `num_workers`, `prefetch_factor`, `persistent_workers`, `pin_memory`) apply from the current config on every reload. Changing them requires no preparation. Scientific selections and normalization still require `--reload`.
 
 Preparation writes the arrays and reload metadata directly. Cached data are trusted; no integrity inventory, checksum pass or verification scan is performed.
 
-In distributed runs, only rank 0 prepares or rebuilds the cache. Other ranks reopen the published metadata and lazy arrays concurrently, without acquiring the preparation writer lock. Zarr stores open when a worker reads a batch. Lightning’s `LOCAL_RANK` is honored even when Slurm rank variables are inherited from the parent. Followers skip logger initialization and hardware/input inventories. Large profile selectors are read-only memory maps, including in spawned loader workers. For compatible physical conventions, on the first reuse of an older selector layout, rank 0 moves selectors out of JSON before launching followers; this preserves the existing spectra and does not read FITS or rebuild observations. Other ranks wait up to an hour only if no cache has been published.
+In distributed runs, only rank 0 prepares or rebuilds the cache. Other ranks reopen the published metadata concurrently, without acquiring the preparation writer lock. Lightning’s `LOCAL_RANK` is honored even when Slurm rank variables are inherited from the parent. Followers skip logger initialization and hardware/input inventories. Other ranks wait up to an hour only if no cache has been published.
 
 ## Times and valid pixels
 

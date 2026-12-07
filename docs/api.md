@@ -4,8 +4,8 @@ Use `spinnme.run()` to train and `spinnme.load()` to export. The [Python export 
 
 ## Run an inversion
 
-```{py:function} spinnme.run(config, *, resume=False, profile=False, reload=False)
-Train from a YAML path, bundled preset or configuration dictionary. Optional `resume`, `reload` and `profile` control execution. Returns `(module, data_module, trainer)` and writes `inversion.pme` to the configured output directory.
+```{py:function} spinnme.run(config, *, profile=False, reload=False)
+Train from a YAML path, bundled preset or configuration dictionary. Optional `reload` and `profile` control execution; a run directory that already holds `last.ckpt` continues from it. Returns `(module, data_module, trainer)` and writes `inversion.pme` to the configured output directory.
 ```
 
 A complete Python dictionary can be passed directly, without saving an input YAML:

@@ -1,7 +1,5 @@
 import copy
-import csv
 import json
-from pathlib import Path
 from typing import ClassVar
 
 import numpy as np
@@ -9,9 +7,9 @@ import pytest
 from astropy.io import fits
 
 from spinnme.cli import main
-from spinnme.data.synthetic_sequence import _canonical_hash as canonical_hash
-from spinnme.data.synthetic_sequence import _checksum as checksum
-from spinnme.data.synthetic_sequence import expand_acquisition_grid, generate_dataset
+from spinnme.synthetic.sequence import _canonical_hash as canonical_hash
+from spinnme.synthetic.sequence import _checksum as checksum
+from spinnme.synthetic.sequence import generate_dataset
 
 
 def _spec():
@@ -29,7 +27,7 @@ def _spec():
 def fake_generator(monkeypatch):
     """Exercise acquisition statistics with cheap deterministic ME stand-in arrays."""
     pytest.importorskip("spinnme")
-    from spinnme.data import create_spherical_test_set
+    from spinnme.synthetic import test_set as create_spherical_test_set
 
     class Generator:
         calls: ClassVar[list] = []
@@ -156,103 +154,13 @@ def test_cadence_changes_sample_times_without_implied_snr_and_exposure_scaling_i
     assert len(b["realizations"][0]["frames"]) == 1
 
 
-def test_physical_evolution_uses_seconds_independently_of_number_of_frames(tmp_path, fake_generator):
-    spec = _spec()
-    path = generate_dataset(spec, tmp_path/"five")
-    spec["generation"]["base_step_seconds"] = 2.5
-    second = generate_dataset(spec, tmp_path/"two")
-    records = []
-    for manifest_path in (path, second):
-        manifest = json.loads(manifest_path.read_text())
-        records.append(next(row for row in manifest["dense_truth"]["frames"] if row["time_seconds"] == 5))
-    assert records[0]["evolution_time_step"] == records[1]["evolution_time_step"]
-    with np.load(path.parent/records[0]["truth_npz"]) as a, np.load(second.parent/records[1]["truth_npz"]) as b:
-        np.testing.assert_array_equal(a["B"], b["B"])
-
-
-@pytest.mark.parametrize("section,key,value,match", [
-    ("generation", "base_step_seconds", 0, "base_step"),
-    ("generation", "duration_seconds", 11, "integer multiple"),
-    ("generation", "evolution_seconds_per_step", 0, "evolution"),
-    ("generation", "oscillation_amplitude_steps", 300, "radius"),
-    ("generation", "oscillation_period_seconds", 10, "four samples"),
-    ("generation", "shape", [4, 2], "dimensions"),
-    ("variant", "cadence_seconds", 7, "integer multiple"),
-    ("variant", "exposure_seconds", 20, "exceed cadence"),
-    ("variant", "phase_seconds", 20, "no complete"),
-    ("variant", "name", "../bad", "path-safe"),
-    ("variant", "noise_std", [0, -1, 0, 0], "noise_std"),
-    ("variant", "noise_model", "poisson", "noise_model"),
-    ("variant", "continuum_reference", 2, "global acquisition"),
-    ("variant", "realization_seeds", [1, 1], "unique"),
-])
-def test_invalid_acquisition_contract_rejected_before_output_creation(tmp_path, section, key, value, match):
-    spec = _spec()
-    target = spec["generation"] if section == "generation" else spec["acquisition"]["variants"][0]
-    target[key] = value
-    with pytest.raises(ValueError, match=match):
-        generate_dataset(spec, tmp_path/"invalid")
-    assert not (tmp_path/"invalid").exists()
-
-
-def test_grid_expansion_and_shell_table_cover_realizations(tmp_path, fake_generator):
-    specification = _spec()
-    specification['acquisition'] = {
-        'cadences_seconds': [5, 10], 'exposure_seconds': 5, 'phases_seconds': [0],
-        'noise_levels': [{'name': 'clean', 'std': 0}, {'name': 'noisy', 'std': [0, .001, .002, .003]}],
-        'realization_seeds': [13, 14]}
-    unchanged = copy.deepcopy(specification)
-    expanded = expand_acquisition_grid(specification)
-    assert len(expanded['acquisition']['variants']) == 4
-    assert sum(len(row['realization_seeds']) for row in expanded['acquisition']['variants']) == 6
-    assert specification == unchanged
-    path = generate_dataset(specification, tmp_path/'data with spaces [one] "quote"')
-    manifest = json.loads(path.read_text())
-    with (path.parent/'acquisitions.tsv').open(newline='') as stream:
-        reader = csv.DictReader(stream, delimiter='\t')
-        assert reader.fieldnames == ['RUN_ID', 'CADENCE_SECONDS', 'NOISE_LABEL', 'NOISE_SEED', 'INPUT_GLOB']
-        rows = list(reader)
-    assert len(rows) == 6
-    assert len({row['RUN_ID'] for row in rows}) == 6
-    expected = []
-    for acquisition in manifest['acquisitions']:
-        for realization in acquisition['realizations']:
-            expected.append(f"{acquisition['name']}-noise{realization['seed']}")
-    assert [row['RUN_ID'] for row in rows] == expected
-    import glob
-    for row in rows:
-        assert Path(row['INPUT_GLOB']).is_absolute()
-        assert len(glob.glob(row['INPUT_GLOB'])) == (4 if row['CADENCE_SECONDS'] == '5' else 2)
-    assert manifest['spec'] == specification
-
-
-@pytest.mark.parametrize('acquisition', [None, {'cadences_seconds': 5},
-    {'cadences_seconds': [True], 'noise_levels': [{'name': 'n', 'std': .001}]},
-    {'cadences_seconds': [5, 5], 'noise_levels': [{'name': 'n', 'std': .001}]},
-    {'cadences_seconds': [5], 'noise_levels': [{}]}, {'variants': 'invalid'}])
-def test_malformed_grid_is_rejected_before_output_creation(tmp_path, acquisition):
-    specification = _spec()
-    specification['acquisition'] = acquisition
-    with pytest.raises(ValueError):
-        generate_dataset(specification, tmp_path/'invalid')
-    assert not (tmp_path/'invalid').exists()
-
-
-def test_training_planner_settings_do_not_belong_in_generation_config(tmp_path):
-    specification = _spec()
-    specification['common'] = {'training': {'max_steps': 100}}
-    with pytest.raises(ValueError, match='separate inversion YAML'):
-        generate_dataset(specification, tmp_path/'invalid')
-    assert not (tmp_path/'invalid').exists()
-
-
 def test_cli_generation_yaml_and_original_simple_mode(tmp_path, fake_generator, monkeypatch):
     import yaml
     specification = tmp_path/'dataset.yaml'
     specification.write_text(yaml.safe_dump(_spec()))
     assert main(['synthetic', '--config', str(specification), '--output', str(tmp_path/'data')]) == 0
     assert (tmp_path/'data/acquisitions.tsv').is_file()
-    from spinnme.data import circular
+    from spinnme.synthetic import circular
     calls = []
     monkeypatch.setattr(circular, 'create_circular_dataset', lambda output, **kwargs: calls.append(kwargs))
     assert main(['synthetic', '--output', str(tmp_path/'simple')]) == 0

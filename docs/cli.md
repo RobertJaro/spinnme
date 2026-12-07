@@ -23,7 +23,6 @@ Use `spinnme COMMAND --help` for all arguments.
 | `download hmi-transmission --input DATA --output PROFILES --email EMAIL` | Download profiles for the supplied Stokes acquisitions |
 | `--reload` | Rebuild prepared caches |
 | `run --device cpu/cuda/auto` | Optional training override; defaults to automatic accelerator detection |
-| `run --resume` | Continue from `last.ckpt` |
 | `run --export fits/npz/jpg` | Export saved grids after training |
 | `run --profile` | Record a bounded performance profile |
 

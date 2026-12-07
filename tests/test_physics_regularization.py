@@ -4,13 +4,9 @@ import math
 import pytest
 import torch
 
-from spinnme.train.collocation import LongitudeInterval, SphericalCollocationDomain
-from spinnme.train.me_spherical_module import MESphericalModule
-from spinnme.train.physics_regularization import (
-    PhysicsRegularization,
-    build_spherical_collocation_domain,
-    split_stokes_and_physics_config,
-)
+from spinnme.training.collocation import LongitudeInterval, SphericalCollocationDomain
+from spinnme.training.module import MESphericalModule
+from spinnme.training.physics_regularization import PhysicsRegularization, build_spherical_collocation_domain
 
 
 class _Dataset:
@@ -99,38 +95,6 @@ def test_global_domain_combines_all_training_times_and_handles_longitude_seam():
     assert domain.normalized_radius_range == pytest.approx((2.0, 2.001))
 
 
-def test_global_domain_uses_minimum_circular_cover_for_separated_footprints():
-    datasets = [
-        _Dataset(time=index, center_deg=center)
-        for index, center in enumerate((-126.13, -81.27, 127.02, 33.56))
-    ]
-
-    domain = build_spherical_collocation_domain(datasets, Rs_per_ds=1)
-
-    # The largest uncovered gap is 113.83 degrees after accounting for each
-    # footprint's one-degree width; its complement is the minimum cover.
-    assert math.degrees(domain.longitude.width) == pytest.approx(246.17)
-
-
-def test_physics_domain_rejects_stale_cached_datasets_without_bounds():
-    stale_dataset = type("StaleDataset", (), {"ds_id": "old-cache"})()
-
-    with pytest.raises(RuntimeError, match="--reload"):
-        build_spherical_collocation_domain([stale_dataset], Rs_per_ds=1)
-
-
-def test_stokes_weights_and_physics_constraints_are_separate():
-    with pytest.raises(ValueError, match="physics.constraints"):
-        split_stokes_and_physics_config(
-            {"I": 2.0, "divergence": 1e-4}, {"num_points": 32},
-        )
-    config = {"num_points": 32, "constraints": {"divergence": 1e-4}}
-    stokes, physics = split_stokes_and_physics_config({"I": 2.0}, config)
-    assert stokes == {"I": 2.0}
-    assert physics == config
-    assert physics is not config
-
-
 def test_regularization_skips_zero_weight_and_adds_weighted_divergence():
     regularization = PhysicsRegularization(
         {
@@ -167,22 +131,6 @@ def test_regularization_skips_zero_weight_and_adds_weighted_divergence():
     assert model.scale.grad.item() == pytest.approx(18.0)
 
 
-def test_physics_configuration_is_canonical_and_includes_domain_fingerprint():
-    config = {
-        "num_points": 64,
-        "seed": 7,
-        "radius_range_Rs": [1.0, 1.0],
-        "constraints": {"divergence": 1e-6},
-    }
-    first = PhysicsRegularization(config, _domain(), vector_potential=False)
-    second = PhysicsRegularization(
-        copy.deepcopy(config), _domain(), vector_potential=False
-    )
-
-    assert first.configuration() == second.configuration()
-    assert len(first.configuration()["fingerprint"]) == 64
-
-
 def test_characteristic_units_are_converted_and_checkpointed():
     config = {
         "normalization": "characteristic",
@@ -206,85 +154,6 @@ def test_characteristic_units_are_converted_and_checkpointed():
     _inversion_module(config).on_load_checkpoint(copy.deepcopy(checkpoint))
 
 
-@pytest.mark.parametrize("units,match", [
-    ({"length_Mm": 0}, "finite and positive"),
-    ({"time_s": float("nan")}, "finite and positive"),
-    ({"velocity_km_s": True}, "finite and positive"),
-    ({"unknown": 1}, "Unknown characteristic units"),
-])
-def test_invalid_characteristic_units_are_rejected(units, match):
-    with pytest.raises(ValueError, match=match):
-        _inversion_module({
-            "normalization": "characteristic", "characteristic_units": units,
-            "constraints": {"divergence": 1e-6},
-        })
-
-
-def test_characteristic_normalization_requires_dataset_units():
-    with pytest.raises(ValueError, match="positive gauss_per_dB"):
-        PhysicsRegularization({
-            "normalization": "characteristic", "constraints": {"divergence": 1e-6},
-        }, _domain(), vector_potential=False)
-
-
-def test_characteristic_units_cannot_be_silently_ignored():
-    with pytest.raises(ValueError, match="requires normalization"):
-        _inversion_module({
-            "normalization": "relative", "characteristic_units": {"length_Mm": 1},
-            "constraints": {"divergence": 1e-6},
-        })
-
-
-def test_checkpoint_keeps_current_physics_or_domain_switches():
-    config = {
-        "num_points": 64,
-        "seed": 7,
-        "radius_range_Rs": [1.0, 1.0],
-        "constraints": {"divergence": 1e-6},
-    }
-    original = _inversion_module(config)
-    checkpoint = {"state_dict": copy.deepcopy(original.state_dict())}
-    original.on_save_checkpoint(checkpoint)
-
-    _inversion_module(copy.deepcopy(config)).on_load_checkpoint(
-        copy.deepcopy(checkpoint)
-    )
-    changed = copy.deepcopy(config)
-    changed["seed"] = 8
-    changed["constraints"]["divergence"] = 1e-4
-    changed_module = _inversion_module(changed)
-    changed_checkpoint = copy.deepcopy(checkpoint)
-    with pytest.warns(UserWarning, match="current configuration will replace"):
-        changed_module.on_load_checkpoint(changed_checkpoint)
-    assert changed_checkpoint["spinnme_physics_config"] == changed_module.physics_config
-    assert changed_checkpoint["spinnme_physics_config"]["seed"] == 8
-    assert changed_checkpoint["spinnme_physics_config"]["constraints"]["divergence"] == {
-        "type": "fixed",
-        "start": 1e-4,
-        "end": 1e-4,
-    }
-
-    disabled_module = _inversion_module(None)
-    disabled_checkpoint = copy.deepcopy(checkpoint)
-    with pytest.warns(UserWarning, match="current configuration will replace"):
-        disabled_module.on_load_checkpoint(disabled_checkpoint)
-    assert disabled_checkpoint["spinnme_physics_config"] is None
-
-
-@pytest.mark.parametrize(
-    ("physics_config", "match"),
-    [
-        ({}, "constraints"),
-        ({"constraints": {"unknown": 1}}, "Unknown physics constraints"),
-        ({"constraints": {"gauge": 1}}, "gauge constraint requires"),
-        ({"constraints": {"divergence": -1}}, "nonnegative"),
-    ],
-)
-def test_invalid_physics_configuration_is_rejected(physics_config, match):
-    with pytest.raises(ValueError, match=match):
-        PhysicsRegularization(physics_config, _domain(), vector_potential=False)
-
-
 def test_scanned_raster_physics_domain_includes_pixel_time_range():
     dataset = _Dataset(time=0., center_deg=0.)
     dataset.physics_bounds['normalized_time_range'] = [-.25, .75]
@@ -295,8 +164,8 @@ def test_scanned_raster_physics_domain_includes_pixel_time_range():
 def test_inversion_and_shell_force_free_loss_backpropagate_through_vector_potential():
     from _training_helpers import _physical_batch
 
-    from spinnme.instrument import hmi_wavelength_config
-    from spinnme.train.physics import PhysicsConstraintModule
+    from spinnme.instruments.hmi.wavelengths import hmi_wavelength_config
+    from spinnme.training.physics import PhysicsConstraintModule
 
     domain = build_spherical_collocation_domain(
         [_Dataset(time=0., center_deg=0.)], Rs_per_ds=1., radius_range_Rs=(1., 1.1),

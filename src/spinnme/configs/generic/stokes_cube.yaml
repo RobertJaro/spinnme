@@ -19,7 +19,6 @@ data:
   num_workers: 4
   num_dataset_workers: 16
   batch_size: 4096
-  dataset_batch_size: 512
   seconds_per_dt: 3600
   gauss_per_dB: 1000
   valid_config:
@@ -49,14 +48,18 @@ instrument:
 
 model:
   type: mlp
-  dim: 128
-  n_layers: 4
+  dim: 512
+  n_layers: 6
   vector_potential: false
   activation: swish
+  differential_rotation: true
   encoding_config:
-    type: fourier
-    num_frequencies: [8, 8, 8, 4]
-    max_frequencies: [4096, 4096, 4096, 4]
+    type: positional_isotropic
+    # [space, time]: 512 spatial directions, 2^0..2^12 (x pi, solar radii);
+    # 32 temporal frequencies, 2^-1.5..2^4.5 (x pi, hours): ~6 h to ~5 min periods.
+    num_frequencies: [512, 32]
+    min_frequencies: [0, -1.5]
+    max_frequencies: [12, 4.5]
 
 training:
   plot_validation: true

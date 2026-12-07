@@ -4,14 +4,14 @@ import torch
 from astropy import units as u
 from tqdm import tqdm
 
-from spinnme.train.spherical_synthesis import (
+from spinnme.forward.spherical_synthesis import (
     correct_spherical_limb_effects,
     field_free_forward_parameters,
     mix_magnetic_filling_factor,
     scale_spherical_forward_parameters,
     transform_spherical_parameters,
 )
-from spinnme.train.stokes_loss import StokesLossModule
+from spinnme.training.stokes_loss import StokesLossModule
 
 
 class SphericalSynthesis:
@@ -122,10 +122,9 @@ class SphericalSynthesis:
             spectral_weights = torch.as_tensor(spectral_weights, dtype=torch.float32).reshape_as(spectral_offsets)
             continuum_weights = torch.as_tensor(continuum_weights, dtype=torch.float32).reshape(
                 n_points, wavelength_grid.shape[-1])
-        is_hmi = forward_model.__class__.__name__ == 'HMIMEAtmosphere'
-        if is_hmi and spectral_response_file is None \
-                and spectral_offsets is None:
-            raise ValueError('HMI synthesis requires a transmission response file or sampled response arrays.')
+        acquisition_response = forward_model.acquisition_response
+        if acquisition_response and spectral_response_file is None and spectral_offsets is None:
+            raise ValueError(f'{instrument_id!r} synthesis requires a transmission response file or sampled response arrays.')
 
         if instrument_id in self.artifact_correction_models and pix is None:
             raise ValueError(f'Artifact correction for {instrument_id!r} requires normalized pix coordinates.')
@@ -184,10 +183,7 @@ class SphericalSynthesis:
 
                 response = {}
                 if spectral_response_file is not None:
-                    from spinnme.loader.spherical import sample_hmi_spectral_response
-                    response = sample_hmi_spectral_response(
-                        spectral_response_file, detector_coords[index]
-                    )
+                    response = forward_model.sample_response(spectral_response_file, detector_coords[index])
                     response = {key: value.to(self.device) for key, value in response.items()}
                 elif spectral_offsets is not None:
                     response = {
@@ -195,7 +191,7 @@ class SphericalSynthesis:
                         'spectral_weights': spectral_weights[index].to(self.device),
                         'continuum_weights': continuum_weights[index].to(self.device),
                     }
-                elif not is_hmi and hasattr(self, 'module'):
+                elif not acquisition_response and hasattr(self, 'module'):
                     response = self.module.default_spectral_response(
                         instrument_id, len(index), wavelength_grid.shape[-1], device=self.device)
                 components = forward_model(

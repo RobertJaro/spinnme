@@ -1,6 +1,6 @@
 import numpy as np
 
-from spinnme.train.atomic_functions import compute_zeeman_strength, get_zeeman_lookup_id, load_zeeman_lookup, threej
+from spinnme.forward.atomic_functions import compute_zeeman_strength, get_zeeman_lookup_id, load_zeeman_lookup, threej
 
 
 def test_effective_triplet_components_have_unit_strength():

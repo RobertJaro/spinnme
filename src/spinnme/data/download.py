@@ -5,7 +5,7 @@ from datetime import UTC
 def _dispatch(source, *, output, start=None, end=None, email=None, product=None,
              telescope=None, cadence="720s", series=None, segments=None,
              time_scale="utc", level="L2", urls=None):
-    """Download HMI, PHI or calibrated Hinode data; importing this module is offline."""
+    """Fetch explicit URLs, or delegate to the instrument's archive client; importing this module is offline."""
     source = source.lower()
     if urls:
         import shutil
@@ -40,28 +40,10 @@ def _dispatch(source, *, output, start=None, end=None, email=None, product=None,
                 temporary.unlink(missing_ok=True)
             paths.append(str(target))
         return paths
-    if source == 'hmi':
-        if not email or start is None:
-            raise ValueError('HMI downloads require email and start.')
-        from .download_hmi import download_series
-        return download_series(output, email, start, end, cadence=cadence,
-                               series=series or product or 'S_720s',
-                               segments=segments, time_scale=time_scale)
-    if source in ('phi', 'phi-hrt', 'phi-fdt'):
-        if start is None or end is None:
-            raise ValueError('PHI downloads require start and end.')
-        from .download_phi import download_phi
-        from .fits import parse_time
-        start = parse_time(start, time_scale).isoformat()
-        end = parse_time(end, time_scale).isoformat()
-        telescope = telescope or (source.split('-')[-1] if '-' in source else 'hrt')
-        return download_phi(output, start, end, telescope, products=product or ('stokes',), level=level)
-    if source == 'hinode':
-        if start is None or end is None:
-            raise ValueError('Hinode downloads require start and end, or explicit URLs.')
-        from .download_hinode import download_hinode
-        return download_hinode(output, start, end, time_scale=time_scale)
-    raise ValueError('Supported download sources are hmi, phi, phi-hrt, phi-fdt and hinode.')
+    from spinnme.instruments import downloader
+    return downloader(source)(source, output, start=start, end=end, email=email, product=product,
+                              telescope=telescope, cadence=cadence, series=series, segments=segments,
+                              time_scale=time_scale, level=level)
 
 
 def download(source, *, output, start=None, end=None, email=None, product=None,

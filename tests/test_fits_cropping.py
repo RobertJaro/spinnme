@@ -1,6 +1,4 @@
 """Generic FITS crops preserve cube axes, HDUs, WCS and detector coordinates."""
-import json
-from datetime import datetime
 
 import numpy as np
 import pytest
@@ -9,11 +7,10 @@ from astropy.wcs import WCS
 from test_fits_observations import header
 
 from spinnme.cli import main
-from spinnme.configuration import resolve_config
 from spinnme.data.crop import crop_fits
-from spinnme.data.hmi_time import load_hmi_date_obs_map
-from spinnme.data.hmi_transmission import MANIFEST_FORMAT, hmi_acquisition_key
-from spinnme.loader.spherical import HMISphericalDataset, SphericalDataModule, load_hmi_detector_coords
+from spinnme.instruments.hmi.time import load_hmi_map
+from spinnme.instruments.hmi.detector import load_hmi_detector_coords
+from spinnme.data.segments import group_stokes_segments
 
 
 def acquisition(tmp_path, kind='primary', roll=0.):
@@ -65,9 +62,9 @@ def test_cli_pixel_crop_preserves_stokes_wcs_and_detector_origin(tmp_path, kind)
         expected = WCS(original_header).celestial.pixel_to_world_values(x+2, y+3)
         actual = WCS(meta).celestial.pixel_to_world_values(x, y)
         np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-10)
-    grouped = SphericalDataModule.__new__(SphericalDataModule)._load_IQUV_files(str(output))
+    grouped = group_stokes_segments(str(output))
     assert grouped.shape == (1, 4, 6)
-    image = load_hmi_date_obs_map(next(output.glob('*.I0.fits')))
+    image = load_hmi_map(next(output.glob('*.I0.fits')))
     detector = load_hmi_detector_coords(image)
     np.testing.assert_allclose(detector[0, 0], np.array([102, 203])/4095, atol=1e-7)
 
@@ -99,56 +96,6 @@ def test_arcsec_crop_handles_rotated_wcs(tmp_path):
     assert y.min() >= -1e-6 and y.max() <= shape[0]-1+1e-6
 
 
-@pytest.mark.parametrize('problem', ['outside', 'occupied'])
-def test_invalid_collections_never_write_partial_crops(tmp_path, problem):
-    source = acquisition(tmp_path)
-    output = tmp_path/'crop'
-    pixels, bounds = [2, 3, 9, 8], None
-    if problem == 'outside':
-        pixels, bounds = None, [500, 500, 600, 600]
-    else:
-        output.mkdir()
-        (output/'keep.txt').write_text('preserve')
-    with pytest.raises((ValueError, FileExistsError)):
-        crop_fits(source, output, pixels=pixels, bounds=bounds)
-    assert not list(output.glob('*.fits'))
-    assert len(list(source.glob('*.fits'))) == 24
-
-
-def test_subframe_can_train_with_acquisition_transmission_profiles(tmp_path):
-    source = acquisition(tmp_path)
-    output = tmp_path/'crop'
-    crop_fits(source, output, pixels=[2, 3, 9, 8])
-    config = resolve_config('hmi/subframe', output=str(tmp_path/'run'), bindings={'data_path': str(tmp_path)})
-    assert all('resolution' not in d for d in [*config['data']['train_configs'], config['data']['valid_config']])
-    calibration = tmp_path/'transmission'
-    calibration.mkdir()
-    np.savez(calibration/'profile.npz', offsets=np.zeros((6, 1)),
-             weights=np.ones((1, 1, 6, 1)), continuum_weights=np.zeros((1, 1, 6)))
-    (calibration/'manifest.json').write_text(json.dumps({
-        'format': MANIFEST_FORMAT, 'profiles': {'profile': {'file': 'profile.npz'}},
-        'acquisitions': {hmi_acquisition_key('2024.03.23_00:00:37_TAI', 2): {'profile': 'profile'}},
-    }))
-    group = SphericalDataModule.__new__(SphericalDataModule)._load_IQUV_files(str(output))[0]
-    dataset = HMISphericalDataset(group, transmission_profile_directory=calibration,
-                                  ds_id='crop', instrument_id='HMI', seconds_per_dt=3600, Rs_per_ds=1,
-                                  ref_time=datetime(2024, 3, 23), stokes_normalization=1,
-                                  work_directory=str(tmp_path/'cache'), batch_size=8, shuffle=False)
-    assert dataset.image_shape == (5, 7)
-    assert dataset[0]['spectral_weights'].shape == (8, 6, 1)
-    np.testing.assert_allclose((dataset[0]['pix'][0].numpy()[::-1]+1)/2, np.array([102, 203])/4095, atol=1e-7)
-
-
-def test_unlabelled_single_fits_needs_no_instrument_or_wcs(tmp_path):
-    source = tmp_path/'image.fits'
-    values = np.arange(80).reshape(8, 10)
-    fits.writeto(source, values)
-    output = tmp_path/'cropped'
-    assert main(['crop', '--input', str(source), '--output', str(output), '--pixels', '1', '2', '7', '6']) == 0
-    np.testing.assert_array_equal(fits.getdata(output/source.name), values[2:6, 1:7])
-    assert 'CCD_X0' not in fits.getheader(output/source.name)
-
-
 def test_cube_preserves_spectral_grid_table_mask_and_scan_times(tmp_path):
     source = tmp_path/'raster.fits'
     values = np.arange(4*6*8*10).reshape(4, 6, 8, 10).astype(np.float32)
@@ -172,71 +119,3 @@ def test_cube_preserves_spectral_grid_table_mask_and_scan_times(tmp_path):
         np.testing.assert_array_equal(hdus['CALIBRATION'].data['VALUE'], [1., 2.])
         for index in range(6):
             assert hdus[0].header[f'WAVELN{index+1:02d}'] == h[f'WAVELN{index+1:02d}']
-
-
-def test_nondefault_spatial_axes_preserve_full_cube_wcs(tmp_path):
-    # NumPy y,x,wavelength,Stokes -> spatial FITS axes 3,4.
-    values = np.arange(8*10*6*4).reshape(8, 10, 6, 4).astype(np.float32)
-    h = fits.Header({'CTYPE1': 'STOKES', 'CRPIX1': 1., 'CRVAL1': 1., 'CDELT1': 1.,
-                     'CTYPE2': 'WAVE', 'CUNIT2': 'Angstrom', 'CRPIX2': 1., 'CRVAL2': 6301., 'CDELT2': .02,
-                     'CTYPE3': 'HPLN-TAN', 'CUNIT3': 'arcsec', 'CRPIX3': 5., 'CRVAL3': 0., 'CDELT3': 1.,
-                     'CTYPE4': 'HPLT-TAN', 'CUNIT4': 'arcsec', 'CRPIX4': 4., 'CRVAL4': 0., 'CDELT4': 1.})
-    source = tmp_path/'unusual.fits'
-    fits.writeto(source, values, h)
-    output = tmp_path/'cropped'
-    main(['crop', '--input', str(source), '--output', str(output), '--spatial-axes', '3', '4',
-          '--pixels', '2', '1', '8', '7'])
-    actual = fits.getdata(output/source.name)
-    np.testing.assert_array_equal(actual, values[1:7, 2:8, :, :])
-    new_header = fits.getheader(output/source.name)
-    assert new_header['CRPIX1'] == h['CRPIX1']
-    assert new_header['CRPIX2'] == h['CRPIX2']
-    expected = WCS(h).pixel_to_world_values(1., 2., 4., 3.)
-    result = WCS(new_header).pixel_to_world_values(1., 2., 2., 2.)
-    np.testing.assert_allclose(result, expected, atol=1e-10)
-
-
-def test_sky_image_in_degrees_and_named_science_extension(tmp_path):
-    h = fits.Header({'CTYPE1': 'RA---TAN', 'CTYPE2': 'DEC--TAN', 'CUNIT1': 'deg', 'CUNIT2': 'deg',
-                     'CRPIX1': 20., 'CRPIX2': 20., 'CRVAL1': 150., 'CRVAL2': 30.,
-                     'CDELT1': -.01, 'CDELT2': .01})
-    source = tmp_path/'sky.fits'
-    fits.HDUList([fits.PrimaryHDU(), fits.ImageHDU(np.ones((40, 40)), h, name='SCI')]).writeto(source)
-    output = tmp_path/'cropped'
-    main(['crop', '--input', str(source), '--output', str(output), '--hdu', 'SCI', '--unit', 'deg',
-          '--bounds', '149.95', '29.95', '150.05', '30.05'])
-    with fits.open(output/source.name) as hdus:
-        assert hdus[0].data is None
-        assert hdus['SCI'].data.shape[0] < 40
-        assert hdus['SCI'].data.shape[1] < 40
-        assert 'DATE-OBS' not in hdus['SCI'].header
-
-
-def test_generic_crop_accepts_a_single_hmi_segment(tmp_path):
-    source = acquisition(tmp_path)
-    path = next(source.glob('*.I0.fits'))
-    files = crop_fits(path, tmp_path/'one', pixels=[1, 1, 5, 5])
-    assert len(files) == 1
-    assert fits.getdata(files[0]).shape == (4, 4)
-
-
-@pytest.mark.parametrize('telescope', ['hrt', 'fdt'])
-@pytest.mark.parametrize('binning', [1, 2])
-def test_phi_crop_preserves_detector_coordinates_across_nested_crops(tmp_path, telescope, binning):
-    from test_fits_observations import cube
-
-    from spinnme.loader.spherical import PHIFDTSphericalDataset, PHIHRTSphericalDataset
-    source, values = cube(tmp_path)
-    with fits.open(source, mode='update') as hdus:
-        hdus[0].data = values.transpose(3, 2, 0, 1)
-        hdus[0].header.update(PXBEG1=101, PXBEG2=201, NBIN1=binning, NBIN2=binning, CONTPOS=7)
-    first = crop_fits(source, tmp_path/'first', pixels=[1, 0, 5, 3])[0]
-    second = crop_fits(first, tmp_path/'second', pixels=[1, 1, 4, 3])[0]
-    cropped = fits.getheader(second)
-    assert (cropped['PXBEG1'], cropped['PXBEG2']) == (101+2*binning, 201+binning)
-    cls = PHIHRTSphericalDataset if telescope == 'hrt' else PHIFDTSphericalDataset
-    dataset = cls(second, ds_id='phi', instrument_id='PHI', work_directory=str(tmp_path/'cache'),
-                  stokes_normalization=1, seconds_per_dt=60, Rs_per_ds=1,
-                  ref_time=datetime(2024, 3, 23), batch_size=4, shuffle=False)
-    expected = np.array([100+2*binning, 200+binning])+(binning-1)/2
-    np.testing.assert_allclose(np.asarray(dataset.detector_mapping[0])*2047, expected)

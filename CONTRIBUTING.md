@@ -42,3 +42,21 @@ installed wheel outside the checkout, run the documented CPU circular example,
 and build the documentation with warnings treated as errors. Publishing to PyPI
 and activating Read the Docs are maintainer actions requiring account access.
 See [RELEASE.md](RELEASE.md) for the publishing setup and release procedure.
+
+## Package layout
+
+| Package | Contents |
+| --- | --- |
+| `spinnme.instruments` | One subpackage per supported instrument (`hmi`, `phi`, `hinode`, `generic`, `synthetic`) and the registry that lists them |
+| `spinnme.data` | Instrument-independent FITS ingestion, observer geometry, preparation cache and batching |
+| `spinnme.forward` | Milne–Eddington forward model, line profiles and spectral responses |
+| `spinnme.training` | Lightning module, optimizers, physics regularization and the run loop |
+| `spinnme.synthetic` | Synthetic observation generators |
+
+### Adding an instrument
+
+1. Create `src/spinnme/instruments/<name>/` with a `dataset.py` holding a `SphericalDataset` subclass. Override `find_files`, `metadata_header` or `observation_time` only where the file layout or time metadata differ from a plain FITS cube.
+2. Add an `atmosphere.py` with an `MEAtmosphere` subclass if the Stokes reference frame differs from the generic model. Optionally add a definition YAML and a `download.py` exposing `download(source, output, **request)`. An `observation.py` holds native conventions of saved observing grids (see `instruments/hmi/observation.py`).
+3. Describe the package with an `Instrument` record named `INSTRUMENT` in its `__init__.py` and append the package name to `_PACKAGES` in `spinnme/instruments/__init__.py`.
+
+Configuration validation, the data module, the training module and the CLI pick the instrument up from the registry; no other file needs a new branch.

@@ -4,7 +4,6 @@ from __future__ import annotations
 import hashlib
 import json
 import tempfile
-import warnings
 from copy import deepcopy
 from dataclasses import fields, is_dataclass
 from datetime import datetime
@@ -19,6 +18,7 @@ from astropy.time import Time
 
 from . import __version__
 from .configuration import config_hash
+from .instruments import observation_hooks
 from .conventions import COORDINATE_CONVENTION_VERSION, AZIMUTH_CONVENTION
 from .synthesis import SphericalSynthesis
 
@@ -59,7 +59,7 @@ def decode(value):
         if "__fits_header__" in value:
             return fits.Header.fromstring(value["__fits_header__"], sep="\n")
         if "__domain_type__" in value:
-            from .train.collocation import LongitudeInterval, SphericalCollocationDomain
+            from .training.collocation import LongitudeInterval, SphericalCollocationDomain
             domain_types = {"LongitudeInterval": LongitudeInterval, "SphericalCollocationDomain": SphericalCollocationDomain}
             return domain_types[value["__domain_type__"]](**decode(value["fields"]))
         return {k: decode(v) for k, v in value.items()}
@@ -132,7 +132,7 @@ def save_snapshot(me_module, data_module, config, path):
         "data_cache_signature": getattr(data_module, "cache_signature", None),
         "conventions": {"version": me_module.coordinate_convention_version,
                         "azimuth": AZIMUTH_CONVENTION,
-                        "hinode_polarization": "solar east-west" if me_module.coordinate_convention_version >= 2 else "legacy image +y",
+                        "hinode_polarization": "solar east-west",
                         "Btheta": "increasing colatitude (southward)", "Bphi": "increasing Carrington longitude",
                         "B_los": "positive toward observer", "v_los": "positive redshift; includes rotation; observer correction excluded",
                         "ambiguity": "unresolved model azimuth branch", "velocity_frame": "Carrington for vr/vtheta/vphi"},
@@ -166,21 +166,17 @@ class Snapshot(SphericalSynthesis):
             raise ValueError("Not a tensor-only SPINNME snapshot.") from error
         if not isinstance(payload, dict):
             raise ValueError("Unsupported .pme payload; expected a versioned SPINNME mapping.")
-        if payload.get("format") != "spinnme" or payload.get("format_version") not in (1, FORMAT_VERSION):
+        if payload.get("format") != "spinnme" or payload.get("format_version") != FORMAT_VERSION:
             raise ValueError(f"Unsupported .pme format/version: {payload.get('format_version')!r}")
         self.metadata = decode(json.loads(payload["metadata_json"]))
         self.format_version = payload['format_version']
-        convention_version = self.metadata.get('conventions', {}).get('version', 1)
-        if convention_version not in (1, COORDINATE_CONVENTION_VERSION):
-            raise ValueError('Unsupported snapshot coordinate convention version.')
-        if self.format_version == 2 and ('version' not in self.metadata.get('conventions', {})
-                or self.metadata['init'].get('coordinate_convention_version') != convention_version):
+        conventions = self.metadata.get('conventions', {})
+        if 'version' not in conventions or 'coordinate_convention_version' not in self.metadata['init']:
             raise ValueError('Snapshot coordinate convention metadata are missing or inconsistent.')
-        if convention_version == 1 and any(
-                item.get('type') == 'hinode' or item.get('line_id') in ('fe-i-6301', 'fe-i-6302')
-                for item in self.metadata['init']['instrument_config']):
-            warnings.warn('Legacy Hinode polarization convention retained. Retrain to correct the '
-                          'inferred physical field; saved dates and geometry are preserved.', UserWarning)
+        if conventions['version'] != COORDINATE_CONVENTION_VERSION:
+            raise ValueError('Unsupported snapshot coordinate convention version.')
+        if self.metadata['init']['coordinate_convention_version'] != conventions['version']:
+            raise ValueError('Snapshot coordinate convention metadata are missing or inconsistent.')
         if self.metadata.get('coordinate_order') != 'xyzt':
             raise ValueError('Snapshot coordinates must use xyzt order.')
         self._asset_directory = tempfile.TemporaryDirectory(prefix="spinnme-response-")
@@ -196,9 +192,8 @@ class Snapshot(SphericalSynthesis):
                 destination.write_bytes(raw)
                 replacements["asset:" + name] = str(destination)
             self.metadata = _replace_assets(self.metadata, replacements)
-            from .train.me_spherical_module import MESphericalModule
+            from .training.module import MESphericalModule
             init = dict(self.metadata["init"])
-            init['coordinate_convention_version'] = convention_version
             # Inference remains eager, independent of the training compiler backend.
             init["compile_config"] = {"me_solver": False}
             self.module = MESphericalModule(**init)
@@ -277,13 +272,9 @@ class Snapshot(SphericalSynthesis):
                 "time": {"model_time": header.get('SPINNME MODEL_TIME'),
                          "geometry_time": header.get('SPINNME GEOMETRY_TIME'), "original": originals},
                 **extra}
-        if instrument_types.get(selected_id) == 'hmi':
-            from .data.hmi_transmission import read_hmi_fits_acquisition
-            try:
-                acquisition = read_hmi_fits_acquisition(path)
-            except (ValueError, KeyError):
-                acquisition = {}
-            row['acquisition_key'] = acquisition.get('acquisition_key')
+        hooks = observation_hooks(instrument_types.get(selected_id))
+        if hooks is not None:
+            row.update(hooks.observation_metadata(path))
         return row
 
     def grid(self, observation=None, *, shape=None, bounds=None, instrument_id=None):
@@ -307,7 +298,9 @@ class Snapshot(SphericalSynthesis):
         from .grids import spatial_header
         header = spatial_header(row['header'])
         types = {item['instrument_id']: item['type'] for item in self.metadata['init']['instrument_config']}
-        is_hmi = types.get(selected_id) == 'hmi' or 'HMI' in str(header.get('INSTRUME', '')).upper()
+        # Native conventions follow the configured instrument, else the FITS header.
+        calibration = observation_hooks(types.get(selected_id))
+        hooks = calibration or observation_hooks(header=header)
         original = {key: header[key] for key in ('DATE-OBS', 'DATE-AVG', 'T_OBS', 'TIMESYS') if key in header}
         timing = row.get('time') or {}
         geometry_time = timing.get('geometry_time') or header.get('SPINNME GEOMETRY_TIME')
@@ -315,11 +308,8 @@ class Snapshot(SphericalSynthesis):
             # Explicit saved geometry wins over alternate native time cards.
             epoch = Time(geometry_time).utc
             header['DATE-AVG'] = getattr(epoch, str(header.get('TIMESYS', 'UTC')).lower()).isot
-            if is_hmi and header.get('T_OBS'):
-                header['T_OBS'] = epoch.tai.isot.replace('-', '.').replace('T', '_') + '_TAI'
-        if is_hmi and header.get('T_OBS'):
-            from .data.hmi_time import hmi_coordinate_header
-            header = hmi_coordinate_header(header)
+        if hooks is not None:
+            header = hooks.coordinate_header(header, epoch if geometry_time is not None else None)
         if geometry_time is None:
             epoch = Map(np.zeros((1, 1)), header).reference_date.utc
         row['time'] = {**timing,
@@ -327,15 +317,8 @@ class Snapshot(SphericalSynthesis):
                        'geometry_time': epoch.isot,
                        'original': timing.get('original', original)}
         row['header'] = dict(header)
-        if types.get(selected_id) == 'hmi' and row.get('detector_mapping') is None:
-            from .loader.spherical import hmi_detector_mapping
-            map_ = Map(np.broadcast_to(np.zeros((1, 1), dtype=np.uint8), row['shape']), header)
-            try:
-                origin, step = hmi_detector_mapping(map_)
-            except ValueError:
-                pass
-            else:
-                row.update(detector_mapping=[origin.tolist(), step.tolist()], pix_convention='detector')
+        if calibration is not None and row.get('detector_mapping') is None:
+            row.update(calibration.detector_calibration(row['shape'], header))
         return prepare_grid(row, shape=shape, bounds=bounds)
 
     def geometry(self, observation=None, *, indices=None, time=None, instrument_id=None):
@@ -412,7 +395,7 @@ class Snapshot(SphericalSynthesis):
         from .exports import EvaluationResult, expand_parameters, parameter_units
         from .grids import GridGeometry, support_mask
         from .progress import progress as track_progress
-        from .train.spherical_synthesis import scale_spherical_forward_parameters, transform_spherical_parameters
+        from .forward.spherical_synthesis import scale_spherical_forward_parameters, transform_spherical_parameters
         if isinstance(batch_size, (bool, np.bool_)) or not isinstance(batch_size, Integral) or batch_size < 1:
             raise ValueError("batch_size must be a positive integer.")
         if isinstance(mu_limit, (bool, np.bool_)) or not isinstance(mu_limit, Real) or not np.isfinite(mu_limit) or not 0 <= mu_limit < 1:

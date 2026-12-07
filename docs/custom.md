@@ -41,7 +41,6 @@ data:
     <<: *observation
     sample_idx: 0
   batch_size: 4096
-  dataset_batch_size: 512
   num_workers: 4
   num_dataset_workers: 1
   seconds_per_dt: 3600

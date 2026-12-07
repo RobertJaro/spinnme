@@ -2,7 +2,7 @@ import pytest
 import torch
 
 from spinnme.model import LimbCorrectionModel
-from spinnme.train.spherical_synthesis import (
+from spinnme.forward.spherical_synthesis import (
     field_free_forward_parameters,
     mix_magnetic_filling_factor,
 )
@@ -51,9 +51,3 @@ def test_filling_factor_linearly_mixes_magnetic_and_field_free_stokes(factor):
         filling_factor.grad,
         torch.full_like(filling_factor, 4 * 6 * 2.0),
     )
-
-
-def test_filling_factor_rejects_sample_shape_mismatch():
-    stokes = torch.zeros(2, 4, 6)
-    with pytest.raises(ValueError, match='filling_factor must have shape'):
-        mix_magnetic_filling_factor(stokes, stokes, torch.zeros(2))

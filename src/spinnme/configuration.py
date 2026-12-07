@@ -22,19 +22,18 @@ TRAINING_KEYS = {'epochs', 'max_steps', 'check_val_every_n_epoch', 'val_check_in
                  'enable_model_summary', 'gradient_clip_val', 'deterministic', 'log_every_n_steps',
                  'accumulate_grad_batches'}
 DATA_KEYS = {'train_configs', 'valid_config', 'seconds_per_dt', 'Rs_per_ds', 'gauss_per_dB',
-             'stokes_normalization', 'ref_time', 'batch_size', 'dataset_batch_size', 'num_workers',
-             'num_dataset_workers', 'balance_train_configs', 'preparation_seed',
+             'stokes_normalization', 'ref_time', 'batch_size', 'num_workers',
+             'num_dataset_workers', 'preparation_seed',
              'prefetch_factor', 'persistent_workers', 'pin_memory'}
 DATASET_KEYS = {'type', 'data_path', 'instrument_id', 'line_id', 'loss_weight', 'stokes_normalization',
                 'data_hdu', 'spatial_header_hdu', 'axis_order', 'stokes_order', 'stokes_signs',
                 'wavelength_center', 'wavelength_grid', 'wavelength_unit', 'wavelength_grid_is_offsets',
                 'wavelength_hdu', 'wavelength_range', 'spatial_wcs_axes', 'observer', 'time_reference', 'time_scale',
                 'continuum_index', 'time_hdu', 'detector_shape', 'detector_origin', 'detector_step',
-                'mu_limit', 'pixel_mask', 'polarization_filter', 'oversample_factor', 'noise',
+                'mu_limit', 'pixel_mask', 'polarization_filter', 'noise',
                 'sample_idx', 'n_samples', 'first_n_samples',
                 'time_range', 'exclude_samples', 'exclude_times', 'transmission_profile_directory',
-                'resolution',
-                'filter_nans', 'shuffle', 'pad_last_batch'}
+                'resolution'}
 
 
 def list_configs():
@@ -159,12 +158,6 @@ def validate_config(config, *, require_input=True):
         raise ValueError(f"Unknown top-level configuration keys: {sorted(unknown)}")
     if config.get("schema_version", 1) != SCHEMA_VERSION:
         raise ValueError(f"Unsupported schema_version: {config.get('schema_version')}")
-    def has_replay(node):
-        if isinstance(node, dict):
-            return any("replay" in str(key).lower() or has_replay(v) for key, v in node.items())
-        return isinstance(node, list) and any(has_replay(v) for v in node)
-    if has_replay(config):
-        raise ValueError("Replay has been removed. Use optional polarization oversampling instead.")
     logging = config.get('logging', {})
     if not isinstance(logging, dict):
         raise ValueError('logging must be a YAML mapping.')
@@ -184,7 +177,8 @@ def validate_config(config, *, require_input=True):
     datasets = data.get("train_configs", [])
     if not isinstance(datasets, list) or not datasets:
         raise ValueError("data.train_configs must contain at least one spherical dataset.")
-    supported = {"hmi", "phi-hrt", "phi-fdt", "phi_hrt", "phi_fdt", "fits", "hinode", "test"}
+    from .instruments import dataset_instrument, dataset_types
+    supported = set(dataset_types())
     definitions = config.get('instrument', [])
     if not isinstance(definitions, list) or not definitions or any(
             not isinstance(row, dict) or not isinstance(row.get('instrument_id'), str)
@@ -207,10 +201,11 @@ def validate_config(config, *, require_input=True):
             raise ValueError(f"Unsupported spherical dataset type {dataset.get('type')!r}.")
         if dataset.get("instrument_id") not in instruments:
             raise ValueError(f"Dataset instrument_id {dataset.get('instrument_id')!r} has no instrument definition.")
-        if dataset.get('type') == 'hinode':
+        source = dataset_instrument(dataset['type'])
+        if source.requires_model_type:
             definition = next(row for row in definitions if row['instrument_id'] == dataset['instrument_id'])
-            if definition.get('type') != 'hinode':
-                raise ValueError('Calibrated Hinode data require instrument type: hinode for solar-frame polarization.')
+            if definition.get('type') != source.model_type:
+                raise ValueError(f'{source.name} data require instrument type: {source.model_type}.')
         if require_input and not dataset.get("data_path"):
             raise ValueError("Supply --input or data.train_configs[*].data_path.")
     return config
@@ -231,7 +226,7 @@ def resolve_config(source, *, overrides=(), input_path=None, output=None, work_p
         definitions = definitions if isinstance(definitions, list) else [definitions]
         if not definitions or any(not isinstance(definition, dict) for definition in definitions):
             raise ValueError('Instrument YAML must contain a mapping or a nonempty list of mappings.')
-        forward_keys = {'type', 'instrument_id', 'line_id', 'line', 'atomic_parameters', 'line_config',
+        forward_keys = {'type', 'instrument_id', 'line_id', 'atomic_parameters',
                         'j_up', 'j_low', 'g_up', 'g_low', 'velocity_correction', 'limb_correction', 'artifact_correction',
                         'spectral_response'}
         data_keys = {'axis_order', 'stokes_order', 'stokes_signs', 'wavelength_center', 'wavelength_grid',

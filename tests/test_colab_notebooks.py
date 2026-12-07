@@ -19,7 +19,7 @@ from test_fits_cropping import acquisition
 from test_fits_observations import header
 
 from spinnme.cli import main
-from spinnme.data.hmi_transmission import MANIFEST_FORMAT, hmi_acquisition_key
+from spinnme.instruments.hmi.transmission import MANIFEST_FORMAT, hmi_acquisition_key
 
 matplotlib.use('Agg')
 NOTEBOOKS = Path(__file__).resolve().parents[1] / 'examples' / 'colab'
@@ -125,7 +125,7 @@ def test_colab_end_to_end(name, tmp_path, monkeypatch):
                 if name == 'hinode_sp':
                     # Exercise the full workflow with a small CPU model and eager synthesis.
                     namespace['config']['model'].update(dim=16, n_layers=2)
-                    namespace['config']['data'].update(batch_size=32, dataset_batch_size=16,
+                    namespace['config']['data'].update(batch_size=32,
                                                        num_dataset_workers=0)
                     namespace['config']['training']['compile_config']['me_solver'] = False
             # Execute only repository-owned notebook cells to test the published workflow.

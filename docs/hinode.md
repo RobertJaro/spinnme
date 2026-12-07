@@ -114,7 +114,7 @@ Use the Python helper to write a calibrated raster, then pass that file to the r
 ```python
 from pathlib import Path
 from astropy.io import fits
-from spinnme.data.prepare_hinode import prepare_hinode_raster
+from spinnme.instruments.hinode.raster import prepare_hinode_raster
 
 prepare_hinode_raster(
     sorted(Path("data/hinode-slits").glob("*.fits")),
@@ -148,7 +148,7 @@ To use more observed samples, retain the original pixels or widen the fitted win
 
 ## Atomic parameters
 
-Both channels resolve their atomic constants from `spinnme.instrument.SPECTRAL_LINES`:
+Both channels resolve their atomic constants from `spinnme.instruments.lines.SPECTRAL_LINES`:
 
 | Line (air wavelength, Å) | Lower level | Upper level | `g_low` | `g_up` | Effective Landé factor |
 | --- | --- | --- | --- | --- | --- |

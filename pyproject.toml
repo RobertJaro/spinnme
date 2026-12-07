@@ -22,7 +22,7 @@ classifiers = [
 ]
 dependencies = [
   "numpy>=1.26", "scipy>=1.11", "torch>=2.9,<3", "astropy>=6",
-  "sunpy[map]>=6", "pytorch-lightning>=2.6,<3", "zarr>=3.1,<4",
+  "sunpy[map]>=6", "pytorch-lightning>=2.6,<3",
   "PyYAML>=6", "python-dateutil>=2.8", "tqdm>=4.66", "matplotlib>=3.8",
   "filelock>=3.12",
 ]

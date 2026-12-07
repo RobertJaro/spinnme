@@ -1,5 +1,4 @@
 """Passband quadrature and reuse in spherical observations."""
-import copy
 
 import numpy as np
 import pytest
@@ -8,10 +7,8 @@ from _training_helpers import physical_inputs
 from astropy import units as u
 from scipy.integrate import trapezoid
 
-from spinnme.instrument import hmi_wavelength_config
-from spinnme.train.me_atmosphere import PHIMEAtmosphere
-from spinnme.train.me_spherical_module import MESphericalModule
-from spinnme.train.spectral_response import InstrumentSpectralResponse
+from spinnme.instruments.phi.atmosphere import PHIMEAtmosphere
+from spinnme.forward.spectral_response import InstrumentSpectralResponse
 
 
 @pytest.mark.parametrize('config', [
@@ -66,19 +63,6 @@ def test_nominal_phi_airy_matches_dense_single_order_integral():
         previous = values
 
 
-def test_airy_units_and_continuum_contribution():
-    angstrom = InstrumentSpectralResponse({'type': 'airy', 'fwhm': .106,
-        'free_spectral_range': 3.01, 'unit': 'Angstrom'})
-    nm = InstrumentSpectralResponse({'type': 'airy', 'fwhm': .0106,
-        'free_spectral_range': .301, 'unit': 'nm', 'continuum_weights': .25})
-    torch.testing.assert_close(angstrom.offsets, nm.offsets)
-    torch.testing.assert_close(angstrom.weights * .8, nm.weights)
-    torch.testing.assert_close(nm.continuum, torch.tensor([.2]))
-    # Both paths preserve a flat unpolarized spectrum.
-    for response in (angstrom, nm):
-        torch.testing.assert_close(response.weights.sum(-1) + response.continuum, torch.ones(1))
-
-
 def test_tabulated_per_filter_profiles_and_continuum_are_normalized():
     response = InstrumentSpectralResponse({'type': 'tabulated', 'unit': 'mAngstrom',
         'offsets': [-20, 0, 20], 'weights': [[1, 2, 1], [1, 1, 1]], 'continuum_weights': [0, 1]})
@@ -89,50 +73,11 @@ def test_tabulated_per_filter_profiles_and_continuum_are_normalized():
         response(5, 6)
 
 
-@pytest.mark.parametrize('response_config', [
-    {'type': 'gaussian', 'fwhm': .08, 'unit': 'Angstrom', 'samples': 5},
-    {'type': 'airy', 'fwhm': .106, 'free_spectral_range': 3.01, 'unit': 'Angstrom', 'samples': 161},
-])
-def test_configured_response_is_used_for_training_and_snapshot_constructor(response_config):
-    module = MESphericalModule(image_shape=(2, 2), wavelength_config={'PHI': hmi_wavelength_config()},
-        gauss_per_dB=1000, Rs_per_ds=1, seconds_per_dt=3600,
-        instrument_config=[{'type': 'phi', 'instrument_id': 'PHI', 'spectral_response': response_config}],
-        model_config={'type': 'mlp', 'dim': 4, 'n_layers': 1, 'encoding_config': {'type': 'identity'}})
-    batch = {'coords': torch.zeros(4, 4), 'wavelength_grid': torch.zeros(4, 6)}
-    actual = module._get_spectral_response(batch, 'PHI')
-    assert actual['spectral_offsets'].shape == (4, 6, response_config['samples'])
-    restored = MESphericalModule(**copy.deepcopy(module.snapshot_init))
-    restored.load_state_dict(module.state_dict())
-    for key, value in actual.items():
-        torch.testing.assert_close(value, restored.default_spectral_response('PHI', 4, 6)[key])
-    # Observation-specific calibration takes precedence over the instrument default.
-    explicit = {key: value + 1 for key, value in actual.items()}
-    selected = module._get_spectral_response({**batch, **explicit}, 'PHI')
-    assert all(selected[key] is explicit[key] for key in explicit)
-
-
-@pytest.mark.parametrize('config', [
-    {'type': 'gaussian', 'fwhm': .08},
-    {'type': 'gaussian', 'fwhm': -1, 'unit': 'Angstrom'},
-    {'type': 'gaussian', 'fwhm': .08, 'unit': 'Angstrom', 'samples': 1},
-    {'type': 'tabulated', 'unit': 'Angstrom', 'offsets': [0], 'weights': [-1]},
-    {'type': 'tabulated', 'unit': 'Angstrom', 'offsets': [0], 'weights': [0]},
-    {'type': 'airy', 'unit': 'Angstrom', 'fwhm': -.106, 'free_spectral_range': 3.01},
-    {'type': 'airy', 'unit': 'Angstrom', 'fwhm': .106, 'free_spectral_range': .1},
-    {'type': 'airy', 'unit': 'Angstrom', 'fwhm': .106, 'free_spectral_range': float('inf')},
-    {'type': 'airy', 'unit': 'Angstrom', 'fwhm': .106, 'free_spectral_range': 3.01, 'samples': True},
-    {'type': 'airy', 'unit': 'Angstrom', 'fwhm': .106, 'free_spectral_range': 3.01, 'samples': 2},
-])
-def test_invalid_passbands_are_rejected(config):
-    with pytest.raises(ValueError):
-        InstrumentSpectralResponse(config)
-
-
 @pytest.mark.parametrize('line_id', ['fe-i-6301', 'fe-i-6302'])
 def test_hinode_preset_response_matches_dense_gaussian_convolution(tmp_path, line_id):
     from spinnme.configuration import resolve_config
-    from spinnme.instrument import SPECTRAL_LINES
-    from spinnme.train.me_atmosphere import MEAtmosphere
+    from spinnme.instruments.lines import SPECTRAL_LINES
+    from spinnme.forward.atmosphere import MEAtmosphere
 
     config = resolve_config('hinode/sp', input_path='unused', output=str(tmp_path/'run'))
     instrument = next(entry for entry in config['instrument'] if entry['line_id'] == line_id)

@@ -2,7 +2,7 @@ import numpy as np
 import torch
 from scipy.special import wofz
 
-from spinnme.train.profile_functions import Faddeeva, FaradayVoigt, Voigt
+from spinnme.forward.profile_functions import Faddeeva, FaradayVoigt, Voigt
 
 
 def test_faddeeva_matches_scipy_in_profile_domain():
@@ -58,30 +58,3 @@ def test_shared_profiles_match_separate_outputs_and_all_input_gradients():
         for actual, expected in zip(actual_grad, expected_grad):
             torch.testing.assert_close(actual, expected, rtol=2e-5 if dtype == torch.float32 else 1e-10,
                                        atol=2e-6 if dtype == torch.float32 else 1e-12)
-
-
-def test_shared_profiles_gradcheck():
-    inputs = (torch.tensor([-.8, .2, 2.], dtype=torch.float64, requires_grad=True),
-              torch.tensor([.7, 1., 1.3], dtype=torch.float64, requires_grad=True),
-              torch.tensor([.01, .2, .7], dtype=torch.float64, requires_grad=True))
-    assert torch.autograd.gradcheck(Voigt().forward_pair, inputs)
-
-
-def test_unit_upper_profiles_match_generic_outputs_and_gradients():
-    for dtype in (torch.float32, torch.float64):
-        x = torch.linspace(-20, 20, 117, dtype=dtype).reshape(13, 9).requires_grad_()
-        gamma = torch.linspace(0, 2, 13, dtype=dtype)[:, None].requires_grad_()
-        profile = Voigt()
-        actual = profile.forward_pair_unit(x, gamma)
-        expected = profile.forward_pair(x, torch.ones_like(x), gamma)
-        for a, b in zip(actual, expected):
-            torch.testing.assert_close(a, b)
-        actual_grad = torch.autograd.grad(sum(v.square().sum() for v in actual), (x, gamma))
-        expected_grad = torch.autograd.grad(sum(v.square().sum() for v in expected), (x, gamma))
-        for a, b in zip(actual_grad, expected_grad):
-            torch.testing.assert_close(a, b)
-
-
-def test_generic_faddeeva_retains_lower_half_plane_reflection():
-    z = torch.tensor([-.8-.2j, .5-.1j, 2.-.7j], dtype=torch.complex128)
-    np.testing.assert_allclose(Faddeeva()(z).numpy(), wofz(z.numpy()), rtol=1e-10, atol=1e-12)

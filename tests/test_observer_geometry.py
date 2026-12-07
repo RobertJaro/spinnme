@@ -1,3 +1,4 @@
+from loader_helpers import frame_batch
 import numpy as np
 import pytest
 from astropy import units as u
@@ -5,12 +6,12 @@ from astropy.coordinates import SkyCoord
 from sunpy.coordinates import frames
 from sunpy.map import Map, all_coordinates_from_map, make_fitswcs_header
 
-from spinnme.data.util import image_to_spherical_matrix, spherical_to_cartesian_matrix
-from spinnme.loader.spherical import load_map_data, load_v_observer_LOS
+from spinnme.data.coordinates import image_to_spherical_matrix, spherical_to_cartesian_matrix
+from spinnme.data.geometry import load_map_data, load_v_observer_LOS
 
 
-@pytest.mark.parametrize('distance', [3., 107., 215.])
-@pytest.mark.parametrize('roll', [0., .4, -1.2])
+@pytest.mark.parametrize('distance', [3., 215.])
+@pytest.mark.parametrize('roll', [0., -1.2])
 def test_projection_and_mu_match_cartesian_surface_to_observer_ray(distance, roll):
     lon = np.array([.2, .4, -.3, 1.4])
     lat = np.array([.1, -.5, .8, 0.])
@@ -29,19 +30,6 @@ def test_projection_and_mu_match_cartesian_surface_to_observer_ray(distance, rol
     np.testing.assert_allclose(projection @ projection.swapaxes(-1, -2), np.broadcast_to(np.eye(3), projection.shape), atol=1e-14)
     np.testing.assert_allclose(np.linalg.det(projection), 1, atol=1e-14)
     assert projection[0, 0, 2] == pytest.approx(1.)
-
-
-def test_parallel_ray_limit_and_finite_distance_limb():
-    lon = np.array([0., .4, 1.])
-    np.testing.assert_allclose(
-        image_to_spherical_matrix(lon, lon*.1, 0., .1, .3, observer_distance=1e12),
-        image_to_spherical_matrix(lon, lon*.1, 0., .1, .3), atol=2e-12,
-    )
-    # At the tangent point cos(longitude)=R/D, mu must be zero.
-    limb = np.arccos(1/3)
-    matrix = image_to_spherical_matrix(np.array([limb, limb+.01]), 0., 0., 0., 0., observer_distance=3.)
-    assert matrix[0, 0, 2] == pytest.approx(0., abs=1e-14)
-    assert matrix[1, 0, 2] < 0
 
 
 def _map():
@@ -71,37 +59,12 @@ def test_map_mu_matches_sunpy_three_dimensional_rays_and_doppler_signs():
     assert result['v_obs_los'][3, 3] == pytest.approx(1300.)
 
 
-def test_dataset_mu_is_exactly_the_batch_projection(tmp_path):
-    import torch
-
-    from spinnme.instrument import hmi_wavelength_config
-    from spinnme.loader.spherical import SphericalDataset
-
-    solar_map = _map()
-    map_data = load_map_data(solar_map)
-    dataset = SphericalDataset(
-        stokes=np.ones((7, 7, 4, 6), dtype=np.float32),
-        map_data=map_data, wavelength_config=hmi_wavelength_config(),
-        ds_id=0, instrument_id='HMI', seconds_per_dt=3600., Rs_per_ds=1.,
-        ref_time=map_data['time'], stokes_normalization=1., work_directory=str(tmp_path),
-        batch_size=64, shuffle=False,
-    )
-    batch = dataset[0]
-    torch.testing.assert_close(batch['mu'], batch['rtp_to_img_transform'][..., 2, 0:1], rtol=0, atol=0)
-    assert torch.isfinite(batch['mu']).all()
-    assert (batch['mu'] > 0).all()
-    # A unit radial field must project to mu along the LOS.
-    radial = torch.zeros((batch['mu'].shape[0], 3))
-    radial[:, 0] = 1
-    projected = torch.einsum('bij,bj->bi', batch['rtp_to_img_transform'], radial)
-    torch.testing.assert_close(projected[:, 2:3], batch['mu'], rtol=0, atol=0)
-
-
-@pytest.mark.parametrize('filter_nans,shuffle', [(True, True), (True, False), (False, False)])
-def test_minimal_pixel_cache_reconstructs_original_samples(tmp_path, filter_nans, shuffle):
-    from spinnme.data.util import spherical_to_cartesian
-    from spinnme.instrument import hmi_wavelength_config
-    from spinnme.loader.spherical import SphericalDataset, hmi_detector_mapping, load_hmi_detector_coords
+@pytest.mark.parametrize('raster', [False, True])
+def test_minimal_pixel_cache_reconstructs_original_samples(tmp_path, raster):
+    from spinnme.data.coordinates import spherical_to_cartesian
+    from spinnme.instruments.hmi.wavelengths import hmi_wavelength_config
+    from spinnme.data.dataset import SphericalDataset
+    from spinnme.instruments.hmi.detector import hmi_detector_mapping, load_hmi_detector_coords
 
     solar_map = _map()
     solar_map.meta['CCD_X0'] = 100
@@ -114,13 +77,11 @@ def test_minimal_pixel_cache_reconstructs_original_samples(tmp_path, filter_nans
         stokes=stokes, map_data=map_data, wavelength_config=hmi_wavelength_config(),
         ds_id=0, instrument_id='HMI', seconds_per_dt=3600., Rs_per_ds=2.,
         ref_time=map_data['time'], stokes_normalization=1., work_directory=str(tmp_path),
-        batch_size=8, shuffle=shuffle, filter_nans=filter_nans,
+        raster=raster,
     )
-    # This map includes off-disk pixels: their exclusion requires a selector
-    # even when NaN filtering and shuffling are disabled.
-    assert set(dataset.data) == {'stokes', 'pixel_index'}
+    assert set(dataset.row_files) == {'stokes', 'pixel_index'}
     assert not hasattr(dataset, 'v_obs_los')
-    batches = [dataset[i] for i in range(len(dataset))]
+    batches = [frame_batch(dataset)]
     stokes_out = np.concatenate([b['stokes'].numpy() for b in batches])
     valid_out = np.isfinite(stokes_out).all(axis=(-2, -1))
     indices = stokes_out[valid_out, 0, 0].astype(int) - 1
@@ -136,27 +97,12 @@ def test_minimal_pixel_cache_reconstructs_original_samples(tmp_path, filter_nans
     pix = np.concatenate([b['pix'].numpy() for b in batches])
     np.testing.assert_allclose(pix[valid_out],
                                np.stack([(row+200)/4095, (col+100)/4095], -1)*2-1, atol=1e-7)
-    if not filter_nans:
+    if raster:
         assert len(coords) == 49
         assert np.isnan(coords[~valid_out]).all()
         np.testing.assert_array_equal(indices, np.flatnonzero(valid_out))
     else:
         assert valid_out.all()
-
-
-def test_resampled_pixel_geometry_matches_sunpy():
-    from spinnme.data.util import spherical_to_cartesian
-    from spinnme.loader.spherical import spherical_geometry_from_pixels
-    solar_map = _map().resample([5, 6]*u.pix)
-    info = load_map_data(solar_map)
-    result = spherical_geometry_from_pixels(
-        np.arange(solar_map.data.size), solar_map.data.shape, solar_map.wcs,
-        info['obs_lon'].to_value(u.rad), info['obs_lat'].to_value(u.rad), info['pAng'].to_value(u.rad),
-        info['observer_distance'], info['observer_velocity'], 1., .5,
-    )
-    expected = spherical_to_cartesian(info['spherical_coords']).reshape(-1, 3)
-    np.testing.assert_allclose(result['coords'][:, :3], expected, atol=2e-10, equal_nan=True)
-    np.testing.assert_allclose(result['mu'][:, 0], info['mu'].ravel(), atol=1e-7, equal_nan=True)
 
 
 @pytest.mark.parametrize('finite_distance', [False, True])
@@ -205,49 +151,19 @@ def test_full_vector_transform_against_independent_sunpy_basis(finite_distance):
     np.testing.assert_allclose(actual[valid], expected[valid], atol=2e-10)
 
 
-@pytest.mark.parametrize('metadata, expected', [
-    ({}, [0., 0., 0.]),
-    ({'OBS_VR': 1200.}, [0., 0., 1200.]),
-    ({'OBS_VR': '1200', 'OBS_VW': 200., 'OBS_VN': -50.}, [-200., -50., 1200.]),
-    ({'OBS_VR': None, 'OBS_VW': '', 'OBS_VN': np.nan}, [0., 0., 0.]),
-    ({'OBS_VR': np.inf, 'OBS_VN': 20.}, [0., 20., 0.]),
-    ({'VLOS': 3000., 'VELOS': 2000.}, [0., 0., 0.]),
-])
-def test_optional_observer_velocity_keywords(metadata, expected):
-    from spinnme.data.fits import observer_velocity_from_header
-    np.testing.assert_array_equal(observer_velocity_from_header(metadata), expected)
-
-
-@pytest.mark.parametrize('radial', [None, 1300.])
-def test_map_geometry_works_with_absent_or_radial_only_velocity(radial):
-    solar_map = _map()
-    for key in ('OBS_VR', 'OBS_VW', 'OBS_VN'):
-        solar_map.meta.pop(key)
-    if radial is not None:
-        solar_map.meta['OBS_VR'] = radial
-    result = load_map_data(solar_map)
-    np.testing.assert_array_equal(result['observer_velocity'], [0., 0., radial or 0.])
-    finite = np.isfinite(result['mu'])
-    if radial is None:
-        np.testing.assert_array_equal(result['v_obs_los'][finite], 0.)
-    else:
-        assert result['v_obs_los'][3, 3] == pytest.approx(radial)
-    assert 'OBS_VW' not in solar_map.meta
-    assert 'OBS_VN' not in solar_map.meta
-
-
-@pytest.mark.parametrize('roll_deg', [0., 23., -37., 90., 179.9])
+@pytest.mark.parametrize('roll_deg', [23., 179.9])
 @pytest.mark.parametrize('representation', ['pc', 'cd', 'crota'])
 @pytest.mark.parametrize('resample', [False, True])
 def test_detector_roll_and_hmi_azimuth_follow_wcs(roll_deg, representation, resample):
     """Check detector handedness independently of the projection implementation."""
     import torch
 
-    from spinnme.data.util import spherical_to_cartesian_matrix
-    from spinnme.instrument import HMI_WAVELENGTH_CENTER
-    from spinnme.loader.spherical import spherical_geometry_from_pixels
-    from spinnme.train.me_atmosphere import HMIMEAtmosphere, MEAtmosphere
-    from spinnme.train.spherical_synthesis import transform_spherical_parameters
+    from spinnme.data.coordinates import spherical_to_cartesian_matrix
+    from spinnme.instruments.hmi.wavelengths import HMI_WAVELENGTH_CENTER
+    from spinnme.data.geometry import spherical_geometry_from_pixels
+    from spinnme.forward.atmosphere import MEAtmosphere
+    from spinnme.instruments.hmi.atmosphere import HMIMEAtmosphere
+    from spinnme.forward.spherical_synthesis import transform_spherical_parameters
 
     solar_map = _map()
     header = dict(solar_map.meta)

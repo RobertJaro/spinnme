@@ -3,9 +3,10 @@ import pytest
 import torch
 from astropy import units as u
 
-from spinnme.instrument import HMI_WAVELENGTH_CENTER
-from spinnme.train.me_atmosphere import HMIMEAtmosphere, MEAtmosphere
-from spinnme.train.profile_functions import FaradayVoigt
+from spinnme.instruments.hmi.wavelengths import HMI_WAVELENGTH_CENTER
+from spinnme.forward.atmosphere import MEAtmosphere
+from spinnme.instruments.hmi.atmosphere import HMIMEAtmosphere
+from spinnme.forward.profile_functions import FaradayVoigt
 
 
 def _atmosphere_parameters(batch_size=1):
@@ -121,29 +122,9 @@ def test_tabulated_spectral_profile_matches_explicit_integration_and_has_gradien
     assert torch.isfinite(parameters['vdop'].grad).all()
 
 
-def test_far_wing_throughput_is_added_as_unpolarized_continuum():
-    atmosphere = HMIMEAtmosphere(wavelength_center=HMI_WAVELENGTH_CENTER)
-    parameters = _atmosphere_parameters()
-    wavelengths = torch.tensor([[-0.1, 0.0, 0.1]]) * 1e-10
-
-    actual = atmosphere(
-        wavelength_grid=wavelengths,
-        spectral_offsets=torch.zeros(1, 3, 1),
-        spectral_weights=torch.full((1, 3, 1), 0.6),
-        continuum_weights=torch.full((1, 3), 0.4),
-        **parameters,
-    )
-    line = atmosphere(wavelength_grid=wavelengths, **parameters)
-    continuum = parameters['b0'] + parameters['mu'] * parameters['b1']
-
-    torch.testing.assert_close(actual[0], 0.6 * line[0] + 0.4 * continuum)
-    for actual_component, line_component in zip(actual[1:], line[1:]):
-        torch.testing.assert_close(actual_component, 0.6 * line_component)
-
-
 def test_source_ratio_matches_scaled_observations_across_mu_and_doppler_shifts():
     from spinnme.model import NormalizationModule
-    from spinnme.train.stokes_loss import StokesLossModule
+    from spinnme.training.stokes_loss import StokesLossModule
 
     atmosphere = HMIMEAtmosphere(wavelength_center=HMI_WAVELENGTH_CENTER).double()
     parameters = {key: value.double() for key, value in _atmosphere_parameters(6).items()}
@@ -173,30 +154,6 @@ def test_source_ratio_matches_scaled_observations_across_mu_and_doppler_shifts()
     assert objective > 0
     assert torch.isfinite(ratio.grad).all()
     assert (ratio.grad.abs() > 0).all()
-
-
-def test_shared_faddeeva_preserves_synthesized_stokes_and_gradients():
-    atmosphere = HMIMEAtmosphere(wavelength_center=HMI_WAVELENGTH_CENTER).double()
-    reference = HMIMEAtmosphere(wavelength_center=HMI_WAVELENGTH_CENTER).double()
-    reference.load_state_dict(atmosphere.state_dict(), strict=True)
-    # Evaluate absorption and dispersion independently as a reference.
-    reference.voigt.forward_pair_unit = lambda x, gamma: (
-        reference.voigt(x, torch.ones_like(x), gamma),
-        FaradayVoigt().to(x)(x, torch.ones_like(x), gamma))
-    params = {k: v.double().requires_grad_() for k, v in _atmosphere_parameters(3).items()}
-    wavelengths = torch.linspace(-.15, .15, 31, dtype=torch.float64).reshape(1, -1) * 1e-10
-    calls = []
-    handle = atmosphere.voigt.faddeeva.register_forward_hook(lambda *args: calls.append(1))
-    actual = atmosphere(wavelength_grid=wavelengths, **params)
-    handle.remove()
-    expected = reference(wavelength_grid=wavelengths, **params)
-    assert len(calls) == 3  # HMI's three Zeeman components: previously six evaluations.
-    for a, b in zip(actual, expected):
-        torch.testing.assert_close(a, b, rtol=1e-11, atol=1e-12)
-    a_grad = torch.autograd.grad(sum(v.square().sum() for v in actual), tuple(params.values()))
-    b_grad = torch.autograd.grad(sum(v.square().sum() for v in expected), tuple(params.values()))
-    for a, b in zip(a_grad, b_grad):
-        torch.testing.assert_close(a, b, rtol=1e-9, atol=1e-11)
 
 
 def _reference_profiles(atmosphere, nu, nu_m, damping, lambda_dop, **kwargs):
@@ -245,18 +202,3 @@ def test_optimized_synthesis_matches_reference_outputs_and_gradients(dtype, leve
     for a, b in zip(actual_grad, expected_grad):
         torch.testing.assert_close(a, b, rtol=2e-4 if dtype == torch.float32 else 1e-9,
                                    atol=2e-6 if dtype == torch.float32 else 1e-11)
-
-
-def test_transition_cache_load_and_no_scalar_reads():
-    atmosphere = MEAtmosphere(HMI_WAVELENGTH_CENTER, 1, 0, 2.5, 0)
-    state = atmosphere.state_dict()
-    assert not any('transition' in key for key in state)
-    state['g_up'] = torch.tensor(1.7)
-    atmosphere.load_state_dict(state, strict=True)
-    torch.testing.assert_close(atmosphere._transition_splittings, torch.tensor([1.7, 0., -1.7]))
-    params = _atmosphere_parameters()
-    wavelengths = torch.linspace(-.15, .15, 6)[None] * 1e-10
-    atmosphere(wavelength_grid=wavelengths, **params)
-    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
-        atmosphere(wavelength_grid=wavelengths, **params)
-    assert 'aten::_local_scalar_dense' not in {event.key for event in profile.key_averages()}

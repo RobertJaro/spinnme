@@ -44,7 +44,7 @@ The CLI uses the defaults. For custom numerical settings, use the preparation fu
 
 ```python
 import os
-from spinnme.data.hmi_transmission import prepare_hmi_transmission_directory
+from spinnme.instruments.hmi.transmission import prepare_hmi_transmission_directory
 
 prepare_hmi_transmission_directory(
     inputs=["./data/hmi/stokes"],

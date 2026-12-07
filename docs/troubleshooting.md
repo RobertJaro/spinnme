@@ -35,13 +35,13 @@ Check the spatial WCS, finite Stokes values, source masks, positive continuum an
 
 ## Memory errors or poor convergence
 
-Start with a small spatial/time subset. Check Stokes residuals, normalization, wavelength positions and calibration before increasing model size. Reduce training `data.batch_size` and `data.dataset_batch_size` together, preserving divisibility; reduce inference `--batch-size` independently.
+Start with a small spatial/time subset. Check Stokes residuals, normalization, wavelength positions and calibration before increasing model size. Reduce training `data.batch_size`; reduce inference `--batch-size` independently.
 
 For a non-finite loss or gradient, read the run's `numerical_failures/` report. Check invalid inputs and normalization first. Disable optional compilation to isolate compiler issues; use `--profile` to identify slow operations.
 
 ## Resume fails
 
-`--resume` needs `last.ckpt` in the output directory and a compatible scientific configuration. A `.pme` snapshot is for inference. Use a new output directory after changing data, model or objective settings; see [training](training.md).
+A run continues from `last.ckpt` in its output directory and needs a compatible scientific configuration. A `.pme` snapshot is for inference. Use a new output directory after changing data, model or objective settings; see [training](training.md).
 
 ## Export or reference comparison fails
 

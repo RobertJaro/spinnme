@@ -1,6 +1,6 @@
 import torch
 
-from spinnme.train.soap import SOAP
+from spinnme.training.soap import SOAP
 
 
 def test_closure_runs_with_gradients_enabled():

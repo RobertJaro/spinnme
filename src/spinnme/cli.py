@@ -13,7 +13,8 @@ def _config_options(parser):
     parser.add_argument("--input", help="Files, directory, or quoted glob; binds the first and additional unset training inputs, plus validation")
     parser.add_argument("--run_path", "--run-path", "--output", "--out", dest="output", help="Overwrite <<run_path>> / path")
     parser.add_argument("--work_path", "--work-path", "--work-directory", dest="work_path", help="Overwrite <<work_path>> / work_path")
-    parser.add_argument("--instrument", help="YAML instrument definition or bundled hmi/hinode/phi_hrt/phi_fdt name")
+    from .instruments import definition_names
+    parser.add_argument("--instrument", help="YAML instrument definition or bundled name: " + ", ".join(definition_names()))
     parser.add_argument("--reload", action="store_true", help="Rebuild prepared caches from the current inputs")
 
 
@@ -40,7 +41,6 @@ def build_parser():
     _config_options(run)
     run.add_argument("--device", choices=["cpu", "cuda", "auto"],
                      help="Optional training override; default detects available accelerators")
-    run.add_argument("--resume", action="store_true", help="Resume last.ckpt explicitly")
     run.add_argument("--profile", action="store_true")
     run.add_argument("--export", choices=["fits", "npz", "jpg"], help="Export all saved native grids after training")
     prep = commands.add_parser("prep", help="Validate inputs and create reusable training caches")
@@ -68,7 +68,8 @@ def build_parser():
     inspect = commands.add_parser("inspect", help="Inspect snapshot grids or FITS metadata")
     inspect.add_argument("path")
     download = commands.add_parser("download", help="Download archive products with a checksum manifest")
-    download.add_argument("source", choices=["hmi", "hmi-transmission", "phi", "hinode"])
+    from .instruments import download_sources
+    download.add_argument("source", choices=[*download_sources(), "hmi-transmission"])
     download.add_argument("--output", "--out", dest="output", required=True)
     download.add_argument("--input", nargs="+", help="Downloaded Stokes directories/files/globs for hmi-transmission")
     download.add_argument("--overwrite", action="store_true", help="Regenerate hmi-transmission profile files")
@@ -121,16 +122,14 @@ def _run(args):
     from .training.runner import run
     config = _resolved(args)
     output = Path(config["path"])
-    if (output / "inversion.pme").exists() and not args.resume:
-        raise FileExistsError(f"{output}/inversion.pme exists; choose a new output or --resume.")
-    run(config, resume=args.resume, profile=args.profile, reload=args.reload)
+    run(config, profile=args.profile, reload=args.reload)
     if args.export:
         from . import load
         device = args.device if args.device in {"cpu", "cuda"} else None
         with load(output / "inversion.pme", device=device) as snapshot:
             for observation in snapshot.observations:
                 snapshot.evaluate(observation["id"]).write(output / "exports" / observation["id"],
-                    format=args.export, overwrite=args.resume)
+                    format=args.export, overwrite=True)
     print(output / "inversion.pme")
 
 
@@ -249,7 +248,7 @@ def _download(args):
             raise ValueError('download hmi-transmission requires --input and --email.')
         if args.segments:
             raise ValueError('--segments is supported for HMI data downloads only.')
-        from .data.hmi_transmission import prepare_hmi_transmission_directory
+        from .instruments.hmi.transmission import prepare_hmi_transmission_directory
         print(prepare_hmi_transmission_directory(args.input, args.output, email=args.email,
                                                  overwrite=args.overwrite))
         return
@@ -284,7 +283,7 @@ def _synthetic(args):
             raise ValueError('Use --config or the simple --size/--frames options, not both.')
         import yaml
 
-        from .data.synthetic_sequence import generate_dataset
+        from .synthetic.sequence import generate_dataset
         try:
             specification = yaml.safe_load(Path(args.config).expanduser().read_text())
         except yaml.YAMLError as error:
@@ -293,7 +292,7 @@ def _synthetic(args):
         print(manifest)
         print(manifest.parent / 'acquisitions.tsv')
     else:
-        from .data.circular import create_circular_dataset
+        from .synthetic.circular import create_circular_dataset
         print(create_circular_dataset(args.output, size=args.size if args.size is not None else 32,
                                       frames=args.frames if args.frames is not None else 2))
 

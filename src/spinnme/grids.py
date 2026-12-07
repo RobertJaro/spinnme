@@ -109,8 +109,8 @@ class GridGeometry:
 
     def __init__(self, row):
         from .data.fits import observer_velocity_from_header
-        from .data.util import image_p_angle
-        from .loader.spherical import require_observer_metadata
+        from .data.coordinates import image_p_angle
+        from .data.geometry import require_observer_metadata
         self.row = row
         self.header = spatial_header(row['header'])
         self.map = Map(np.zeros((1, 1), dtype=np.uint8), self.header)
@@ -124,7 +124,7 @@ class GridGeometry:
         self.velocity = np.asarray(geometry.get('observer_velocity', observer_velocity_from_header(self.header)))
 
     def pixels(self, indices, *, Rs_per_ds, normalized_time, seconds_per_dt, scan_times=True):
-        from .loader.spherical import spherical_geometry_from_pixels
+        from .data.geometry import spherical_geometry_from_pixels
         row = self.row
         g = spherical_geometry_from_pixels(indices, row['shape'], self.wcs, self.lon, self.lat,
                                            self.angle, self.distance, self.velocity, Rs_per_ds, normalized_time,
@@ -151,7 +151,7 @@ class GridGeometry:
         """
         from sunpy.coordinates import frames
 
-        from .data.util import (
+        from .data.coordinates import (
             cartesian_to_spherical_matrix,
             image_to_spherical_matrix,
             observer_ray_and_mu,

@@ -1,6 +1,6 @@
 import torch
 
-from spinnme.train.spherical_synthesis import transform_spherical_parameters
+from spinnme.forward.spherical_synthesis import transform_spherical_parameters
 
 
 def _transform_field(field):

@@ -3,7 +3,6 @@ import numpy as np
 from astropy.io import fits
 
 
-
 def slit(tmp_path):
     raw = np.arange(4*8*6, dtype=np.float32).reshape(4, 8, 6)
     header = fits.Header({'CRVAL1': 6302., 'CRPIX1': 2., 'CDELT1': -.02,
@@ -18,7 +17,7 @@ def test_cli_downloads_stokes_by_time_without_reference(tmp_path, monkeypatch):
     import io
     import json
     from spinnme.cli import main
-    from spinnme.data.download_hinode import ARCHIVE
+    from spinnme.instruments.hinode.download import ARCHIVE
 
     source = slit(tmp_path)
     names = [f'SP3D20240323_0200{second}.6C.fits' for second in (35, 36, 37)]
@@ -34,7 +33,7 @@ def test_cli_downloads_stokes_by_time_without_reference(tmp_path, monkeypatch):
             return io.BytesIO(source.read_bytes())
         return io.BytesIO(pages.get(url, b''))
 
-    monkeypatch.setattr('spinnme.data.download_hinode.urlopen', urlopen)
+    monkeypatch.setattr('spinnme.instruments.hinode.download.urlopen', urlopen)
     monkeypatch.setattr('urllib.request.urlopen', urlopen)
     output = tmp_path/'download'
     command = ['download', 'hinode', '--output', str(output),
@@ -48,13 +47,3 @@ def test_cli_downloads_stokes_by_time_without_reference(tmp_path, monkeypatch):
     count = len(requests)
     assert main(command) == 0
     assert len(requests) == count  # Existing verified files are reused.
-
-
-def test_cli_preserves_explicit_url_downloads(tmp_path, monkeypatch):
-    from spinnme.cli import main
-    calls = []
-    monkeypatch.setattr('spinnme.data.download.download', lambda *a, **k: calls.append((a, k)))
-    urls = ['https://example.org/a.fits', 'https://example.org/b.fits']
-    assert main(['download', 'hinode', '--output', str(tmp_path), '--url', urls[0], '--url', urls[1]]) == 0
-    assert calls[0][0] == ('hinode',)
-    assert calls[0][1]['urls'] == urls

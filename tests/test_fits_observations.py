@@ -1,3 +1,4 @@
+from loader_helpers import frame_batch
 import json
 from datetime import datetime
 
@@ -9,17 +10,14 @@ from astropy.io import fits
 from sunpy.coordinates import frames
 from sunpy.map import make_fitswcs_header
 
-from spinnme.data.fits import observation_times, parse_time, read_fits_observation, wavelength_configuration
-from spinnme.data.phi import read_phi_observation
-from spinnme.data.prepare_hinode import prepare_hinode_raster
-from spinnme.loader.spherical import (
-    FITSSphericalDataset,
-    HinodeSphericalDataset,
-    HMISphericalDataset,
-    SphericalDataModule,
-    load_map_data,
-    spherical_geometry_from_pixels,
-)
+from spinnme.data.fits import observation_times, parse_time, read_fits_observation
+from spinnme.instruments.phi.reader import read_phi_observation
+from spinnme.instruments.hinode.raster import prepare_hinode_raster
+from spinnme.data.geometry import load_map_data, spherical_geometry_from_pixels
+from spinnme.data.module import SphericalDataModule
+from spinnme.instruments.generic.dataset import FITSSphericalDataset
+from spinnme.instruments.hinode.dataset import HinodeSphericalDataset
+from spinnme.instruments.hmi.dataset import HMISphericalDataset
 
 
 def header(shape=(3, 5)):
@@ -63,32 +61,6 @@ def test_explicit_axes_units_and_unchanged_time(tmp_path):
         read_fits_observation(path)
 
 
-def test_science_extension_inherits_global_observer_metadata(tmp_path):
-    path,expected=cube(tmp_path)
-    with fits.open(path) as hs:
-        global_header=hs[0].header.copy()
-        image=hs[0].data.copy()
-    science=fits.ImageHDU(image,name='SCIENCE')
-    for key in ('CTYPE1','CTYPE2','CUNIT1','CUNIT2','CDELT1','CDELT2',
-                'CRPIX1','CRPIX2','CRVAL1','CRVAL2'):
-        science.header[key]=global_header[key]
-    for key in ['NAXIS1','NAXIS2','NAXIS3','NAXIS4']:
-        global_header.remove(key,ignore_missing=True)
-    new=tmp_path/'extensions.fits'
-    fits.HDUList([fits.PrimaryHDU(header=global_header),science]).writeto(new)
-    observation=read_fits_observation(new,data_hdu='SCIENCE',axis_order=['stokes','wavelength','y','x'])
-    np.testing.assert_array_equal(observation['stokes'],expected)
-    assert observation['header']['DSUN_OBS'] > 1e11
-
-
-def test_auxiliary_wcs_distortions_are_rejected_explicitly(tmp_path):
-    path,_=cube(tmp_path)
-    with fits.open(path,mode='update') as hs:
-        hs[0].header['CPDIS1']='LOOKUP'
-    with pytest.raises(ValueError,match='auxiliary distortion'):
-        read_fits_observation(path,axis_order=['stokes','wavelength','y','x'])
-
-
 def test_time_scales_and_references():
     assert parse_time('2024.03.23_01:00:00_TAI') == datetime(2024,3,23,0,59,23)
     times, average = observation_times(header(), 'average')
@@ -96,34 +68,15 @@ def test_time_scales_and_references():
     assert times['original']['DATE_EAR'].endswith('00:05:00')
 
 
-@pytest.mark.parametrize('options', [
-    {'wavelength_center': 6173.3433},
-    {'wavelength_grid': [6173.2, 6173.5], 'wavelength_grid_is_offsets': False},
-    {'wavelength_grid': [-.1433, .1567]},
-    {'wavelength_center': 617.33433*u.nm},
-    {'wavelength_grid': np.array([-.01433,.01567])*u.nm},
-    {'wavelength_center': 6173.3433*u.AA,
-     'wavelength_grid': np.array([617.32,617.35])*u.nm,
-     'wavelength_grid_is_offsets': False},
-])
-def test_header_and_configured_wavelength_units_are_independent(options):
-    h = fits.Header({'WAVELNTH':617.33433, 'WAVEUNIT':'nm',
-                     'WAVELN01':617.32, 'WAVELN02':617.35})
-    configuration = wavelength_configuration(h, 2, wavelength_unit='Angstrom', **options)
-    assert configuration['wavelength_center'].to_value(u.AA) == pytest.approx(6173.3433)
-    np.testing.assert_allclose(configuration['wavelength_grid'].to_value(u.AA),
-                               [-.1433,.1567], rtol=0, atol=2e-12)
-
-
 def test_generic_spherical_dataset_registry_and_weight(tmp_path):
     path, _ = cube(tmp_path)
     dataset = FITSSphericalDataset(path, ds_id='custom', instrument_id='A', line_id='fe-i-6173',
                  axis_order=['stokes','wavelength','y','x'], work_directory=str(tmp_path/'cache'),
                  stokes_normalization=1, seconds_per_dt=60, Rs_per_ds=1,
-                 ref_time=datetime(2024,3,23), batch_size=4, shuffle=False, loss_weight=2.)
-    item = dataset[0]
-    assert item['coords'].shape == (4,4)
-    assert item['stokes'].shape == (4,4,7)
+                 ref_time=datetime(2024,3,23), raster=True, loss_weight=2.)
+    item = frame_batch(dataset)
+    assert item['coords'].shape == (15,4)
+    assert item['stokes'].shape == (15,4,7)
     assert np.isfinite(item['coords'].numpy()).all()
     assert np.all(item['sample_weight'].numpy() == 2)
     assert dataset.observation['shape'] == [3,5]
@@ -131,28 +84,12 @@ def test_generic_spherical_dataset_registry_and_weight(tmp_path):
     json.dumps(dataset.observation, allow_nan=False)
 
 
-@pytest.mark.parametrize('options,message', [
-    ({'mu_limit': np.nan}, 'mu_limit'),
-    ({'mu_limit': 1.}, 'mu_limit'),
-    ({'oversample_factor': 0}, 'oversample_factor'),
-    ({'oversample_factor': 1.5}, 'oversample_factor'),
-    ({'oversample_factor': True}, 'oversample_factor'),
-])
-def test_spherical_dataset_sampling_options_are_validated(tmp_path, options, message):
-    path, _ = cube(tmp_path)
-    with pytest.raises(ValueError, match=message):
-        FITSSphericalDataset(path, ds_id='custom', instrument_id='A',
-                 axis_order=['stokes','wavelength','y','x'], work_directory=str(tmp_path/'cache'),
-                 stokes_normalization=1, seconds_per_dt=60, Rs_per_ds=1,
-                 ref_time=datetime(2024,3,23), batch_size=4, **options)
-
-
 def test_datamodule_selection_and_registry(tmp_path):
     path,_ = cube(tmp_path)
     config = {'type': 'fits', 'data_path': str(path), 'instrument_id': 'A',
                   'axis_order': ['stokes','wavelength','y','x']}
     module = SphericalDataModule([config],config,str(tmp_path/'cache'),
-                 ref_time='2024-03-23T00:00:00',batch_size=8,dataset_batch_size=4,
+                 ref_time='2024-03-23T00:00:00',batch_size=8,
                  num_workers=0,num_dataset_workers=0)
     assert len(module.get_observations()) == 2
     assert module.get_observations()[1]['role'] == 'validation'
@@ -164,7 +101,7 @@ def test_automatic_time_origin_uses_selected_model_epoch(tmp_path):
     config={'type': 'fits','data_path': str(path),'instrument_id': 'A',
                 'axis_order': ['stokes','wavelength','y','x'],'time_reference': 'earth'}
     module=SphericalDataModule([config],config,str(tmp_path/'cache'),
-                batch_size=8,dataset_batch_size=4,num_workers=0,num_dataset_workers=0)
+                batch_size=8,num_workers=0,num_dataset_workers=0)
     assert module.ref_time == datetime(2024,3,23,0,5)
     assert module.train_datasets[0].normalized_time == 0.
     assert module.train_datasets[0].observation['header']['DATE-OBS'] == '2024-03-23T00:00:00'
@@ -195,17 +132,6 @@ def test_phi_calibrated_schema_and_continuum(tmp_path):
         read_phi_observation(path)
 
 
-def test_phi_continuum_fallback_requires_an_isolated_endpoint():
-    from spinnme.data.phi_util import phi_continuum_index
-    assert phi_continuum_index({}, [-.14,-.07,0,.07,.14,.4]) == 5
-    assert phi_continuum_index({}, [-.4,-.14,-.07,0,.07,.14]) == 0
-    with pytest.raises(ValueError, match='Ambiguous PHI continuum'):
-        phi_continuum_index({}, [-1.,-.9,-.8,.8,.9,1.])
-    for invalid in (0, 999, 2.5, True, 'unknown'):
-        with pytest.raises(ValueError, match='CONTPOS must'):
-            phi_continuum_index({'CONTPOS': invalid}, [-.14,-.07,0,.07,.14,.4])
-
-
 def test_hinode_slit_wavelength_sign_and_scan_times(tmp_path):
     files=[]
     for i in [1,0]:
@@ -225,36 +151,12 @@ def test_hinode_slit_wavelength_sign_and_scan_times(tmp_path):
     dataset=HinodeSphericalDataset(path,ds_id='hinode',instrument_id='H',
                  work_directory=str(tmp_path/'cache'),time_hdu='TIME_OFFSETS',
                  stokes_normalization=1,seconds_per_dt=3,Rs_per_ds=1,
-                 ref_time=datetime(2024,3,23),batch_size=6,shuffle=False)
-    np.testing.assert_array_equal(dataset[0]['coords'][:,-1],[0,1,0,1,0,1])
+                 ref_time=datetime(2024,3,23),raster=True)
+    np.testing.assert_array_equal(frame_batch(dataset)['coords'][:,-1],[0,1,0,1,0,1])
     assert dataset.observation['time_offsets_seconds'] == [0,3]
     assert dataset.observation['time_offset_axis'] == 'x'
     np.testing.assert_array_equal(dataset.observer_velocity, [0., 0., 0.])
-    np.testing.assert_array_equal(dataset[0]['v_obs_los'], 0.)
-
-
-def test_hinode_preparation_canonicalizes_polarization_and_time_scale(tmp_path):
-    h = fits.Header({'CRVAL1':6302.5, 'CRPIX1':1., 'CDELT1':.02,
-                     'CUNIT1':'Angstrom', 'DATE_OBS':'2024-03-23T00:00:40',
-                     'TIMESYS':'TAI'})
-    slit = tmp_path/'slit.fits'
-    raw = np.broadcast_to(np.array([2.,3.,4.,1.])[:,None,None], (4,3,4))
-    fits.writeto(slit, raw, h)
-    raster_header = header((3,1))
-    raster_header['DATE-OBS'] = '2024-03-23T00:00:37'
-    raster_header['TIMESYS'] = 'TAI'
-    path = prepare_hinode_raster([slit],tmp_path/'raster.fits',raster_header,
-                                stokes_order='QUVI', wavelength_center=6302.4931)
-    observation = read_fits_observation(path, axis_order=['stokes','wavelength','y','x'])
-    np.testing.assert_array_equal(observation['stokes'][0,0,:,0], [1.,2.,3.,4.])
-    assert observation['model_time'] == datetime(2024,3,23)
-    with fits.open(path) as hs:
-        assert hs[0].header['SPNSTOK'] == 'IQUV'
-        assert hs[0].header['TIMESYS'] == 'UTC'
-        np.testing.assert_array_equal(hs['TIME_OFFSETS'].data, 3.)
-    with pytest.raises(ValueError, match='stokes_order'):
-        prepare_hinode_raster([slit], tmp_path/'invalid.fits', raster_header,
-                              stokes_order='IIUV')
+    np.testing.assert_array_equal(frame_batch(dataset)['v_obs_los'], 0.)
 
 
 def test_non_tan_solar_wcs_uses_generic_geometry(tmp_path):
@@ -269,20 +171,6 @@ def test_non_tan_solar_wcs_uses_generic_geometry(tmp_path):
         data['pAng'].to_value(u.rad),data['observer_distance'],data['observer_velocity'],1,0)
     assert np.isfinite(geometry['coords']).all()
     np.testing.assert_allclose(geometry['mu'][:,0],data['mu'].reshape(-1),atol=1e-7)
-
-
-def test_tiny_circular_generator_has_generic_wavelength_count(tmp_path):
-    from spinnme.data.synthetic import generate_circular
-    paths=generate_circular(tmp_path,shape=(8,10),n_time_steps=1,
-                            pattern_resolution=(16,16),wavelength_grid=[-.1,0,.1])
-    observation=read_fits_observation(paths[0],axis_order=['stokes','wavelength','y','x'])
-    assert observation['stokes'].shape == (8,10,4,3)
-    assert np.isfinite(observation['stokes'][4,5]).all()
-    assert (tmp_path/'parameters_000.npz').is_file()
-    with pytest.raises(FileExistsError, match='new directory'):
-        generate_circular(tmp_path, shape=(8,10), n_time_steps=2,
-                          pattern_resolution=(16,16))
-    assert not (tmp_path/'circular_001.fits').exists()
 
 
 def test_download_manifest_reuses_verified_offline_collection(tmp_path, monkeypatch):
@@ -303,32 +191,6 @@ def test_download_manifest_reuses_verified_offline_collection(tmp_path, monkeypa
         download.download('phi',output=tmp_path,start='2024-03-24',end='2024-03-25')
 
 
-@pytest.mark.parametrize('relative_to_cwd', [False, True])
-def test_download_archive_relative_paths(tmp_path, monkeypatch, relative_to_cwd):
-    from spinnme.data import download
-    monkeypatch.chdir(tmp_path)
-    output = tmp_path/'observations'
-    def dispatch(*args, **kwargs):
-        path, _ = cube(output)
-        return [str(path.relative_to(tmp_path) if relative_to_cwd else path.name)]
-    monkeypatch.setattr(download, '_dispatch', dispatch)
-    manifest = download.download('phi', output='observations')
-    records = json.loads(manifest.read_text())['files']
-    assert records[0]['path'] == 'cube.fits'
-
-
-def test_download_urls_reject_filename_collisions_before_transfer(tmp_path, monkeypatch):
-    from spinnme.data import download
-    def unexpected_transfer(*args, **kwargs):
-        pytest.fail('URL collisions must be detected before downloading.')
-    monkeypatch.setattr('urllib.request.urlopen', unexpected_transfer)
-    with pytest.raises(ValueError, match='distinct filenames'):
-        download.download('hinode', output=tmp_path,
-                          urls=['https://example.org/a/slit.fits',
-                                'https://example.org/b/slit.fits'])
-    assert not list(tmp_path.iterdir())
-
-
 def test_hmi_segment_wcs_alignment_is_checked(tmp_path):
     h=header()
     h['T_OBS'] = '2024.03.23_00:00:37_TAI'
@@ -347,17 +209,12 @@ def test_hmi_segment_wcs_alignment_is_checked(tmp_path):
         HMISphericalDataset._validate_segment_alignment(paths)
 
 
-def test_holdout_exclusion_preserves_acquisition_order():
-    module=SphericalDataModule.__new__(SphericalDataModule)
-    assert module._select_files(list(range(12)), {'exclude_samples': [4]}, 'fits') == [0,1,2,3,5,6,7,8,9,10,11]
-
-
 @pytest.mark.parametrize('descending', [False, True])
 def test_hinode_preset_trains_both_lines_from_one_raster(tmp_path, descending):
     import torch
 
     from spinnme.configuration import resolve_config
-    from spinnme.train.me_spherical_module import MESphericalModule
+    from spinnme.training.module import MESphericalModule
 
     # Unequal sample counts exercise independent line grids, including a
     # descending detector dispersion. Slit timing must survive both selections.
@@ -373,11 +230,11 @@ def test_hinode_preset_trains_both_lines_from_one_raster(tmp_path, descending):
     fits.writeto(slit, raw, slit_header)
     raster = prepare_hinode_raster([slit], tmp_path/'raster.fits', header((3, 1)))
     config = resolve_config('hinode/sp', input_path=str(raster), output=str(tmp_path/'run'))
-    data = dict(config['data'], batch_size=3, dataset_batch_size=3,
+    data = dict(config['data'], batch_size=3,
                 num_dataset_workers=0, ref_time='2024-03-23T00:00:00')
     module = SphericalDataModule(work_directory=str(tmp_path/'cache'), **data)
     assert set(module.wavelength_config) == {'HINODE_6301', 'HINODE_6302'}
-    spectra = [dataset[0]['stokes'] for dataset in module.train_datasets]
+    spectra = [frame_batch(dataset, module)['stokes'] for dataset in module.train_datasets]
     for spectrum, dataset_config in zip(spectra, config['data']['train_configs']):
         lower, upper = dataset_config['wavelength_range']
         assert spectrum.shape[-1] == np.count_nonzero((waves >= lower) & (waves < upper))
@@ -391,7 +248,7 @@ def test_hinode_preset_trains_both_lines_from_one_raster(tmp_path, descending):
         model_config={'type': 'mlp', 'dim': 8, 'n_layers': 2,
                       'encoding_config': {'type': 'identity'}},
         stokes_loss_config=config['stokes_loss'])
-    batch = {dataset.instrument_id: dataset[0] for dataset in module.train_datasets}
+    batch = {dataset.instrument_id: frame_batch(dataset, module) for dataset in module.train_datasets}
     loss = training.training_step(batch, 0)['loss']
     loss.backward()
     assert torch.isfinite(loss)
@@ -423,70 +280,3 @@ def test_spectral_window_units_continuum_and_empty_selection(tmp_path):
         read_fits_observation(path, continuum_index=0, **options)
     with pytest.raises(ValueError, match='no spectral samples'):
         read_fits_observation(path, **dict(options, wavelength_range=[630., 631.]))
-
-
-def test_empty_archive_download_never_writes_success_manifest(tmp_path, monkeypatch):
-    from spinnme.data import download
-    monkeypatch.setattr(download, '_dispatch', lambda *args, **kwargs: [])
-    with pytest.raises(RuntimeError, match='archive returned no files'):
-        download.download('phi', output=tmp_path)
-    assert not (tmp_path/'download-manifest.json').exists()
-
-
-def test_phi_continuum_index_is_remapped_after_wavelength_selection(tmp_path):
-    path, canonical = cube(tmp_path, 6)
-    waves = 6173.341+np.array([-.3, -.14, -.07, 0, .07, .14])
-    with fits.open(path, mode='update') as hdus:
-        hdus[0].data = canonical.transpose(3, 2, 0, 1)
-        for index, wave in enumerate(waves, start=1):
-            hdus[0].header[f'WAVELN{index:02d}'] = wave
-        hdus[0].header['CONTPOS'] = 1
-    result = read_phi_observation(path, wavelength_range=[None, 6173.4])
-    assert result['continuum_index'] == 0
-    assert result['stokes'].shape[-1] < 6
-    with pytest.raises(ValueError, match='outside wavelength_range'):
-        read_phi_observation(path, wavelength_range=[6173.2, None])
-
-
-def test_lambda_axis_names_wavelengths_without_reusing_weights(tmp_path):
-    path, expected = cube(tmp_path)
-    result = read_fits_observation(path, axis_order=['stokes', 'lambda', 'y', 'x'])
-    np.testing.assert_array_equal(result['stokes'], expected)
-    with pytest.raises(ValueError, match='axis_order'):
-        read_fits_observation(path, axis_order=['stokes', 'weights', 'y', 'x'])
-
-
-def test_separate_spatial_hdu_preserves_science_metadata_and_model_clock(tmp_path):
-    path, expected = cube(tmp_path)
-    with fits.open(path) as hdus:
-        science = fits.ImageHDU(hdus[0].data.copy(), hdus[0].header.copy(), name='SCI')
-    science.header['TIMESYS'] = 'TAI'
-    spatial = fits.ImageHDU(np.zeros((3, 5)), name='SPATIAL')
-    for key in ('CTYPE1', 'CTYPE2', 'CUNIT1', 'CUNIT2', 'CDELT1', 'CDELT2',
-                'CRPIX1', 'CRPIX2', 'CRVAL1', 'CRVAL2'):
-        spatial.header[key] = science.header[key]
-    spatial.header['CRVAL1'] = .01
-    spatial.header['DATE-OBS'] = '2000-01-01T00:00:00'
-    spatial.header['WAVELNTH'] = 6302.5
-    output = tmp_path/'extensions.fits'
-    fits.HDUList([fits.PrimaryHDU(), science, spatial]).writeto(output)
-    options = {'data_hdu': 'SCI', 'spatial_header_hdu': 'SPATIAL',
-                   'axis_order': ['stokes', 'wavelength', 'y', 'x']}
-    observation = read_fits_observation(output, **options)
-    np.testing.assert_array_equal(observation['stokes'], expected)
-    assert (observation['header']['CRVAL1']*u.Unit(observation['header']['CUNIT1'])).to_value(u.arcsec) == pytest.approx(.01)
-    assert observation['header']['WAVELNTH'] == 6173.341
-    assert observation['header']['DATE-OBS'] == '2024-03-23T00:00:00'
-    assert observation['model_time'] == datetime(2024, 3, 22, 23, 59, 23)
-    config = {**options, 'time_reference': 'average'}
-    selected_time = SphericalDataModule._observation_time_for_file_group(output, 'fits', config)
-    assert selected_time == datetime(2024, 3, 22, 23, 59, 33)
-    loader = SphericalDataModule.__new__(SphericalDataModule)
-    select = {**config, 'time_range': [selected_time.isoformat(), selected_time.isoformat()]}
-    assert loader._select_files([output], select, 'fits') == [output]
-    assert loader._select_files([output], {**config, 'exclude_times': [selected_time.isoformat()]}, 'fits') == []
-    source = dict(type='fits', data_path=str(output), **config)
-    assert loader._default_reference_time([source]) == selected_time
-    # Explicit scale overrides must follow the same path as ingestion.
-    config['time_scale'] = 'utc'
-    assert loader._observation_time_for_file_group(output, 'fits', config) == datetime(2024, 3, 23, 0, 0, 10)

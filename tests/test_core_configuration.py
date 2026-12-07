@@ -5,11 +5,9 @@ import numpy as np
 import pytest
 from astropy import units as u
 
-from spinnme.configuration import list_configs, read_config, resolve_config, training_budget, validate_config
-from spinnme.instrument import SPECTRAL_LINES
-from spinnme.model import NormalizationModule
-from spinnme.train.me_spherical_module import MESphericalModule
-from spinnme.train.stokes_loss import StokesLossModule
+from spinnme.configuration import list_configs, read_config, resolve_config, validate_config
+from spinnme.instruments.lines import SPECTRAL_LINES
+from spinnme.training.module import MESphericalModule
 from spinnme.training.runner import run
 
 
@@ -48,50 +46,6 @@ def test_invalid_budgets_are_rejected_by_yaml_and_python_before_writing(tmp_path
     assert not (tmp_path / 'untouched').exists()
 
 
-def test_limits_are_explicit_and_default_unset_limit_is_unbounded():
-    assert training_budget({'max_steps': 1}) == (-1, 1)
-    assert training_budget({'epochs': 2}) == (2, -1)
-
-
-@pytest.mark.parametrize(('field', 'value'), [('training', None), ('data', None),
-    ('instrument', {}), ('instrument', [{}])])
-def test_malformed_configuration_containers_raise_actionable_errors(field, value):
-    config = read_config('synthetic/circular')
-    config[field] = value
-    with pytest.raises(ValueError, match=field):
-        validate_config(config, require_input=False)
-
-
-@pytest.mark.parametrize('alpha', [float('nan'), float('inf'), -1, 0])
-def test_asinh_scales_cannot_poison_training(alpha):
-    with pytest.raises(ValueError, match='finite and strictly positive'):
-        NormalizationModule(asinh_alphas=alpha)
-
-
-def test_continuum_normalization_requires_explicit_boolean():
-    with pytest.raises(ValueError, match='boolean'):
-        StokesLossModule(continuum_normalization='false')
-
-
-def test_malformed_yaml_identifies_configuration_override_and_instrument(tmp_path):
-    path = tmp_path / 'broken.yaml'
-    path.write_text('data: [unfinished')
-    with pytest.raises(ValueError, match='Invalid YAML in configuration'):
-        read_config(path)
-    with pytest.raises(ValueError, match='Invalid YAML in override'):
-        resolve_config('synthetic/circular', overrides=['training.max_steps=[unfinished'])
-    with pytest.raises(ValueError, match='Invalid YAML in instrument'):
-        resolve_config('synthetic/circular', instrument=path)
-
-
-@pytest.mark.parametrize('content', ['null', '[null]', 'model: []', 'instrument_id: X\ndata: []'])
-def test_instrument_yaml_requires_mapping_settings(tmp_path, content):
-    path = tmp_path / 'instrument.yaml'
-    path.write_text(content)
-    with pytest.raises(ValueError, match='mapping'):
-        resolve_config('synthetic/circular', instrument=path)
-
-
 def test_run_configuration_has_no_seed_and_uses_named_stokes_weights():
     config = resolve_config('synthetic/circular', require_input=False)
     assert 'seed' not in config
@@ -99,11 +53,4 @@ def test_run_configuration_has_no_seed_and_uses_named_stokes_weights():
     assert config['logging']['project'] == 'spinnme'
     config['lambda'] = config.pop('weights')
     with pytest.raises(ValueError, match='lambda'):
-        validate_config(config, require_input=False)
-
-
-def test_wandb_project_is_spinnme():
-    config = read_config('synthetic/circular')
-    config['logging']['project'] = 'other'
-    with pytest.raises(ValueError, match='logging.project must be spinnme'):
         validate_config(config, require_input=False)

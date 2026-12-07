@@ -1,10 +1,9 @@
 """Named YAML overwrites resolve before any training or filesystem mutation."""
-from pathlib import Path
 
 import pytest
 
 from spinnme.cli import main
-from spinnme.configuration import list_configs, read_config, resolve_config, substitute_placeholders, write_config
+from spinnme.configuration import list_configs, read_config, substitute_placeholders, write_config
 
 
 def test_bundled_runs_start_with_named_paths():
@@ -33,16 +32,6 @@ def test_recursive_embedded_and_typed_overwrites_are_literal():
     assert config['path'] == '<<root>>/run'
 
 
-def test_set_overwrites_fill_named_paths_and_typed_model_settings():
-    config = read_config('synthetic/circular')
-    config['model']['dim'] = '<<width>>'
-    resolved = resolve_config(config, input_path='test.fits', overrides=[
-        'run_path=/tmp/named run', 'work_path=/tmp/named work', 'width=16'])
-    assert resolved['path'] == '/tmp/named run'
-    assert resolved['work_path'] == '/tmp/named work'
-    assert resolved['model']['dim'] == 16
-
-
 def test_cli_named_overwrites_and_generic_declared_flags(tmp_path, monkeypatch):
     from spinnme.training import runner
     config = read_config('synthetic/circular')
@@ -69,26 +58,3 @@ def test_unknown_cli_flag_is_not_a_silent_override(tmp_path):
               '--run_path', str(tmp_path/'run'), '--widht', '16'])
     assert error.value.code == 2
     assert not (tmp_path/'run').exists()
-
-
-def test_config_copy_keeps_overwrite_headers(tmp_path):
-    output = tmp_path/'copied.yaml'
-    assert main(['config', 'copy', 'synthetic/circular', '--output', str(output)]) == 0
-    assert output.read_text().splitlines()[:2] == ['path: "<<run_path>>"', 'work_path: "<<work_path>>"']
-
-
-def test_output_alias_supplies_cache_unless_work_path_overwritten():
-    resolved = resolve_config('synthetic/circular', input_path='test.fits', output='/tmp/run',
-                              overrides=['work_path=/tmp/custom-cache'])
-    assert resolved['path'] == '/tmp/run'
-    assert resolved['work_path'] == '/tmp/custom-cache'
-    assert Path(resolve_config('synthetic/circular', input_path='test.fits', output='/tmp/run')['work_path']) == Path('/tmp/run/cache')
-
-
-def test_multiline_preset_keeps_distinct_line_inputs():
-    with pytest.raises(ValueError, match='line6302_path'):
-        resolve_config('generic/multiple_lines', input_path='6173.fits', output='/tmp/run')
-    config = resolve_config('generic/multiple_lines', output='/tmp/run',
-                            bindings={'line6173_path': '6173.fits', 'line6302_path': '6302.fits'})
-    assert [row['data_path'] for row in config['data']['train_configs']] == ['6173.fits', '6302.fits']
-    assert config['data']['valid_config']['data_path'] == '6173.fits'

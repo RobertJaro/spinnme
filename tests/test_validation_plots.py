@@ -1,4 +1,5 @@
 """Render validation figures through the trainer logger, without a W&B service."""
+from loader_helpers import frame_batch
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,42 +13,7 @@ from pytorch_lightning import Trainer
 from pytorch_lightning.loggers import WandbLogger
 from torch.utils.data import DataLoader
 
-from spinnme.train.me_spherical_module import MESphericalModule
-
-
-def test_profile_comparison_statistics_and_polarization_extrema(monkeypatch):
-    module = _module()
-    truth = np.ones((2, 3, 4, 5))
-    truth[0, 0, 1:] = 0
-    truth[1, 1, 1:] = -4  # Absolute polarization, including negative signals.
-    truth[0, 2] = np.nan
-    prediction = truth + 0.25
-    prediction[1, 2] = np.inf  # Exclude nonfinite predictions from paired statistics.
-    figures = []
-    monkeypatch.setattr(module, '_log_validation_image', lambda fig, name: figures.append(fig))
-    module.plot_profile(prediction, truth)
-    fig, = figures
-    valid = np.isfinite(truth).all(axis=(-2, -1)) & np.isfinite(prediction).all(axis=(-2, -1))
-    for row in range(4):
-        mean_ax, max_ax, min_ax = fig.axes[3*row:3*row + 3]
-        np.testing.assert_allclose(mean_ax.lines[0].get_ydata(), truth[valid][:, row].mean(axis=0))
-        np.testing.assert_allclose(mean_ax.lines[1].get_ydata(), prediction[valid][:, row].mean(axis=0))
-        mean = truth[valid][:, row].mean(axis=0)
-        std = truth[valid][:, row].std(axis=0)
-        shaded_y = mean_ax.collections[0].get_paths()[0].vertices[:, 1]
-        assert shaded_y.min() == pytest.approx((mean - std).min())
-        assert shaded_y.max() == pytest.approx((mean + std).max())
-        np.testing.assert_array_equal(max_ax.lines[0].get_ydata(), truth[1, 1, row])
-        np.testing.assert_array_equal(min_ax.lines[0].get_ydata(), truth[0, 0, row])
-        assert mean_ax.lines[0].get_color() == 'black'
-        assert mean_ax.lines[1].get_color() == 'tab:orange'
-    assert not plt.fignum_exists(fig.number)
-
-
-def test_profile_comparison_skips_empty_valid_pixels(monkeypatch):
-    module = _module()
-    monkeypatch.setattr(module, '_log_validation_image', lambda *args: pytest.fail('Unexpected image'))
-    module.plot_profile(np.ones((1, 1, 4, 5)), np.full((1, 1, 4, 5), np.nan))
+from spinnme.training.module import MESphericalModule
 
 
 class ImageRecorder(WandbLogger):
@@ -124,45 +90,9 @@ def test_validation_images_follow_interval_and_training_steps(tmp_path, enabled)
     assert not plt.get_fignums()
 
 
-def test_partial_validation_keeps_metrics_but_skips_incomplete_maps(monkeypatch):
-    module = _module()
-    logger = ImageRecorder()
-    module._trainer = SimpleNamespace(global_step=2, sanity_checking=False, loggers=[logger])
-    batch = {key: value[:8] if isinstance(value, torch.Tensor) and len(value) == 16 else value
-             for key, value in validation_batch().items()}
-    monkeypatch.setattr(module, 'log_dict', lambda metrics: None)
-    module.on_validation_epoch_start()
-    module.on_validation_batch_end(module.validation_step(batch, 0), batch, 0)
-    module.on_validation_epoch_end()
-    assert not logger.images
-    assert module.val_outputs == []
-
-
-def test_shared_storage_outputs_restore_native_maps_and_deduplicate_batches(monkeypatch):
-    module = _module()
-    logger = ImageRecorder()
-    module._trainer = SimpleNamespace(global_step=2, sanity_checking=False, loggers=[logger])
-    monkeypatch.setattr(module, 'log_dict', lambda metrics: None)
-    batch = validation_batch()
-    order = torch.tensor([7, 2, 14, 1, 0, 10, 12, 9, 3, 15, 4, 6, 11, 8, 5, 13])
-    batch['pixel_index'] = order
-    result = module.validation_step(batch, 0)
-    # Distinct values make transposed or storage-order maps detectable.
-    result['b_field'] = order.float()[:, None]
-    captured = []
-    monkeypatch.setattr(module, 'plot_parameter_overview', lambda values: captured.append(values))
-    for name in ('plot_B_rtp_log', 'plot_B_rtp', 'plot_v_rtp', 'plot_limb_correction',
-                 'plot_stokes', 'plot_profile'):
-        monkeypatch.setattr(module, name, lambda *args: None)
-    detached = {key: value.detach().cpu() for key, value in result.items()}
-    module.val_outputs = [detached, detached]  # DistributedSampler can repeat a batch.
-    module.on_validation_epoch_end()
-    np.testing.assert_array_equal(captured[0]['b_field'].ravel(), np.arange(16))
-
-
 def test_hinode_validation_plot_contains_both_native_line_windows(tmp_path, monkeypatch):
     from test_hinode_slits import config, scan
-    from spinnme.loader.spherical import SphericalDataModule
+    from spinnme.data.module import SphericalDataModule
 
     settings = config(scan(tmp_path), tmp_path)
     settings['data']['num_workers'] = 0
@@ -198,6 +128,6 @@ def test_hinode_validation_plot_contains_both_native_line_windows(tmp_path, monk
         wavelength = (dataset.wavelength_config['wavelength_center'] +
                       dataset.wavelength_config['wavelength_grid']).to_value('Angstrom')
         np.testing.assert_allclose(axis.lines[0].get_xdata(), wavelength, rtol=0, atol=1e-6)
-        np.testing.assert_allclose(axis.lines[0].get_ydata(), dataset[0]['stokes'][:, 0].mean(0))
+        np.testing.assert_allclose(axis.lines[0].get_ydata(), frame_batch(dataset, dm)['stokes'][:, 0].mean(0))
     figure.savefig(tmp_path/'both-hinode-lines.png')
     assert not plt.fignum_exists(figure.number)

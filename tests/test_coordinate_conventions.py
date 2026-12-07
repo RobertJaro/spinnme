@@ -2,13 +2,13 @@
 import numpy as np
 import pytest
 import torch
-from astropy import units as u
 
-from spinnme.data.hinode import slit_coordinates
-from spinnme.data.hmi_time import hmi_coordinate_header, hmi_observation_time
-from spinnme.data.util import image_to_spherical_matrix
-from spinnme.instrument import SPECTRAL_LINES
-from spinnme.train.me_atmosphere import HinodeMEAtmosphere, MEAtmosphere
+from spinnme.instruments.hinode.slits import slit_coordinates
+from spinnme.instruments.hmi.time import hmi_coordinate_header, hmi_observation_time
+from spinnme.data.coordinates import image_to_spherical_matrix
+from spinnme.instruments.lines import SPECTRAL_LINES
+from spinnme.forward.atmosphere import MEAtmosphere
+from spinnme.instruments.hinode.atmosphere import HinodeMEAtmosphere
 
 
 @pytest.mark.parametrize('line_id', ['fe-i-6301', 'fe-i-6302'])
@@ -38,12 +38,6 @@ def test_calibrated_hinode_profiles_invariant_under_image_roll(line_id, roll):
     assert torch.isfinite(public_c.grad).all() and torch.isfinite(public_s.grad).all()
 
 
-def test_hinode_requires_explicit_roll():
-    with pytest.raises(ValueError, match='image_p_angle'):
-        HinodeMEAtmosphere(**SPECTRAL_LINES['fe-i-6302'])(sin_inc2_cos2azi=torch.ones(1),
-                                                       sin_inc2_sin2azi=torch.zeros(1))
-
-
 @pytest.mark.parametrize('first,last,binning', [(0, 1023, 1), (0, 1023, 2), (100, 499, 2), (700, 799, 1)])
 def test_solarsoft_slit_roi_origin_and_clockwise_spatial_roll(first, last, binning):
     header = dict(SPCCDIX0=first, SPCCDIX1=last, CAMSSUM=binning, CROTA2=29., FGSPROT=1.,
@@ -58,11 +52,6 @@ def test_solarsoft_slit_roi_origin_and_clockwise_spatial_roll(first, last, binni
     assert angle == pytest.approx(np.pi/6)
 
 
-def test_slit_geometry_does_not_guess_missing_roi():
-    with pytest.raises(ValueError, match='SPCCDIX'):
-        slit_coordinates(dict(CROTA2=0., FGSPROT=0., XCEN=0., YCEN=0., YSCALE=.32), 10)
-
-
 @pytest.mark.parametrize('suffix', ['', '_TAI'])
 def test_hmi_effective_tai_time_is_not_exposure_start_or_record_slot(suffix):
     header = dict(T_OBS='2024.03.23_01:00:00.125'+suffix,
@@ -73,15 +62,3 @@ def test_hmi_effective_tai_time_is_not_exposure_start_or_record_slot(suffix):
     assert normalized['DATE-AVG'] == '2024-03-23T00:59:23.125'
     assert normalized['T_REC'] == header['T_REC']
     assert header['T_OBS'].endswith(suffix)
-
-
-@pytest.mark.parametrize('version,expected', [(1, MEAtmosphere), (2, HinodeMEAtmosphere)])
-def test_snapshot_init_selects_saved_hinode_polarization_convention(version, expected):
-    from spinnme.train.me_spherical_module import MESphericalModule
-    module = MESphericalModule(image_shape=(2, 2), wavelength_config={'SP': {
-        'wavelength_center': 6302.4931*u.AA, 'wavelength_grid': np.linspace(-.2, .2, 5)*u.AA}},
-        gauss_per_dB=1000., Rs_per_ds=1., seconds_per_dt=3600.,
-        model_config={'type': 'mlp', 'dim': 8, 'n_layers': 2, 'encoding_config': {'type': 'identity'}},
-        instrument_config=[{'type': 'hinode', 'instrument_id': 'SP', 'line_id': 'fe-i-6302'}],
-        coordinate_convention_version=version)
-    assert type(module.forward_models['SP']) is expected

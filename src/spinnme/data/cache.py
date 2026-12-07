@@ -1,4 +1,4 @@
-"""Reusable offline preparation caches with JSON metadata and lazy Zarr arrays.
+"""Reusable offline preparation caches: JSON metadata next to the stored profile rows.
 
 Only a fixed set of package dataset classes is restored. The cache contains no
 pickled Python objects and is not a portable inference snapshot. A preparation
@@ -25,28 +25,17 @@ from astropy.wcs import WCS
 from filelock import FileLock
 from pytorch_lightning import LightningDataModule
 
-from spinnme.loader.spherical import (
-    FITSSphericalDataset,
-    HinodeSphericalDataset,
-    HMISphericalDataset,
-    PHIFDTSphericalDataset,
-    PHIHRTSphericalDataset,
-    SphericalDataModule,
-    SphericalDataset,
-    TestSphericalDataset,
-)
+from spinnme.data.module import SphericalDataModule
+from spinnme.instruments import dataset_classes
 from spinnme.distributed import is_primary_process
 from spinnme.progress import progress
 from spinnme.conventions import COORDINATE_CONVENTION_VERSION
-from spinnme.train.data_loader import LazyZarrArrays
 
 _LOADED_MODULES = WeakValueDictionary()
-DATASET_CLASSES = {cls.__name__:cls for cls in (SphericalDataset, FITSSphericalDataset,
-    HMISphericalDataset, PHIHRTSphericalDataset, PHIFDTSphericalDataset,
-    HinodeSphericalDataset, TestSphericalDataset)}
+DATASET_CLASSES = dataset_classes()
 MODULE_FIELDS = ('spectral_response_files','spectral_response_by_acquisition',
-    'batch_size','dataset_batch_size','balance_train_configs','num_workers','num_dataset_workers',
-    'train_config_indices','wavelength_config','stokes_normalization_by_instrument',
+    'batch_size','num_workers','num_dataset_workers',
+    'wavelength_config','stokes_normalization_by_instrument',
     'ref_time','seconds_per_dt','Rs_per_ds','gauss_per_dB','times','image_shape',
     'value_range','data_range','preparation_seed','prefetch_factor','persistent_workers','pin_memory')
 
@@ -99,7 +88,7 @@ def _decode(value, root=None, memo=None):
         elif kind == 'array':
             result = np.asarray(value['value'], dtype=value['dtype'])
         elif kind == 'npy':
-            result = np.load(_inside(root/value['path'], root), mmap_mode='r', allow_pickle=False)
+            result = np.load(_inside(root/value['path'], root), allow_pickle=False)
         elif kind == 'tensor':
             dtype = {'float32': torch.float32, 'float64': torch.float64, 'int32': torch.int32,
                      'int64': torch.int64, 'bool': torch.bool}.get(value['dtype'])
@@ -121,47 +110,39 @@ def _inside(path, root):
     return path
 
 
-def _dataset_metadata(dataset, root):
+def _relative(path, root):
+    return str(_inside(path, root).relative_to(root))
+
+
+def _dataset_metadata(dataset, root, directory):
     name=type(dataset).__name__
     if name not in DATASET_CLASSES:
         raise ValueError(f'Cannot cache unsupported dataset type {name!r}.')
-    attrs={key:value for key,value in vars(dataset).items() if key != 'data'}
-    # Profile selectors are arrays, not JSON metadata. Reopen them as read-only
-    # memory maps without reading their contents on each GPU rank.
-    directory = Path(next(iter(dataset.batches_file_paths.values()))).parent
+    attrs=dict(vars(dataset))
+    # Large arrays are stored next to the profile rows instead of inside the JSON manifest.
     for key, value in list(attrs.items()):
         if isinstance(value, np.ndarray) and value.nbytes >= 65536:
-            if isinstance(value, np.memmap):
-                path = Path(value.filename)
-            else:
-                path = directory/f'{dataset.ds_id}_{key}.npy'
-                np.save(path, value, allow_pickle=False)
-                setattr(dataset, key, np.load(path, mmap_mode='r', allow_pickle=False))
-            attrs[key] = {'__kind__': 'npy', 'path': str(_inside(path, root).relative_to(root))}
-    arrays={}
-    for key,path in dataset.batches_file_paths.items():
-        directory=_inside(path,root)
-        arrays[key]={'path':str(directory.relative_to(root))}
-    return {'class':name,'attributes':_encode(attrs),'arrays':arrays}
+            path = directory/f'{dataset.ds_id}_{key}.npy'
+            np.save(path, value, allow_pickle=False)
+            attrs[key] = {'__kind__': 'npy', 'path': _relative(path, root)}
+    return {'class':name,'attributes':_encode(attrs)}
 
 
 def _restore_dataset(metadata, root, memo=None):
     dataset_class=DATASET_CLASSES.get(metadata['class'])
     if dataset_class is None:
         raise ValueError('Unsupported dataset class in cache.')
-    attributes = _decode(metadata['attributes'], root, memo)
-    if (dataset_class is HinodeSphericalDataset and 'slit_pixel_world' in attributes
-            and 'slit_geometry' not in attributes):
-        raise ValueError('This Hinode cache lacks per-slit physical frames; rebuild it once with --reload.')
-    paths={}
-    for key,description in metadata['arrays'].items():
-        directory=_inside(root/description['path'],root)
-        paths[key]=str(directory)
     dataset=dataset_class.__new__(dataset_class)
-    dataset.__dict__.update(attributes)
-    dataset.batches_file_paths=paths
-    dataset.data=LazyZarrArrays(paths)
+    dataset.__dict__.update(_decode(metadata['attributes'], root, memo))
     return dataset
+
+
+def _store_paths(stores, convert):
+    """Apply ``convert`` to every stored row file path."""
+    return {'train': {key: {'frames': store['frames'],
+                            'paths': {name: convert(path) for name, path in store['paths'].items()}}
+                      for key, store in stores['train'].items()},
+            'validation': [{name: convert(path) for name, path in paths.items()} for paths in stores['validation']]}
 
 
 def _restore(metadata, root):
@@ -176,6 +157,7 @@ def _restore(metadata, root):
     module.valid_datasets = [_restore_dataset(value, root, memo) for value in
                              progress(validations, desc='Loading validation data (cache)')]
     module.valid_dataset = module.valid_datasets[0]
+    module.stores = _store_paths(metadata['stores'], lambda path: str(_inside(root/path, root)))
     module._observations = None
     return module
 
@@ -187,25 +169,18 @@ class _PreparationPending(RuntimeError):
 def _apply_runtime_settings(module, config):
     defaults = {'num_workers': 4, 'prefetch_factor': 2,
                 'persistent_workers': True, 'pin_memory': False,
-                'batch_size': 65536, 'dataset_batch_size': 4096,
-                'balance_train_configs': False}
+                'batch_size': 65536}
     values = {key: config.get(key, default) for key, default in defaults.items()}
     if values['num_workers'] is None:
         values['num_workers'] = 4
-    for key in ('num_workers', 'batch_size', 'dataset_batch_size', 'prefetch_factor'):
+    for key in ('num_workers', 'batch_size', 'prefetch_factor'):
         value = values[key]
         if not isinstance(value, int) or isinstance(value, bool) or value < (0 if key == 'num_workers' else 1):
             raise ValueError(f'{key} must be a {"nonnegative" if key == "num_workers" else "positive"} integer.')
-    for key in ('persistent_workers', 'pin_memory', 'balance_train_configs'):
+    for key in ('persistent_workers', 'pin_memory'):
         if not isinstance(values[key], bool):
             raise ValueError(f'{key} must be a boolean.')
-    previous = {key: getattr(module, key, None) for key in values}
     module.__dict__.update(values)
-    try:
-        module._validate_batch_sizes()
-    except ValueError:
-        module.__dict__.update(previous)
-        raise
 
 
 def _intern_metadata(metadata):
@@ -249,16 +224,17 @@ def _expand_metadata(metadata):
             return {k: expand(v, numeric=array and k == 'value') for k, v in value.items()}
         return value
     return {key: expand(metadata[key]) for key in
-            ('signature', 'module', 'training', 'validation', 'additional_validation') if key in metadata}
+            ('signature', 'module', 'stores', 'training', 'validation', 'additional_validation') if key in metadata}
 
 
 def _load_cached_module(data_config, root, manifest):
     module = _LOADED_MODULES.get(root)
-    cold = module is None
     if module is None:
         metadata = json.loads(manifest.read_text())
         if metadata.get('coordinate_convention_version', 1) != COORDINATE_CONVENTION_VERSION:
-            raise ValueError('Prepared data use legacy coordinate conventions. Rebuild once with --reload; retrain affected inversions.')
+            raise ValueError('Prepared data use other coordinate conventions. Rebuild once with --reload; retrain affected inversions.')
+        if 'stores' not in metadata or any('frame_index' in store['paths'] for store in metadata['stores']['train'].values()):
+            raise ValueError('Prepared data use a previous cache layout. Rebuild once with --reload.')
         module = _restore(_expand_metadata(metadata), root)
         module.cache_signature = metadata['signature']
         module.cache_manifest = str(manifest)
@@ -268,25 +244,19 @@ def _load_cached_module(data_config, root, manifest):
     if requested != len(getattr(module, 'valid_datasets', [module.valid_dataset])):
         raise ValueError('Validation dataset selection changed; rebuild prepared data once with --reload.')
     _apply_runtime_settings(module, data_config)
-    # Older manifests embedded selectors as JSON lists. Convert them once
-    # on the parent before Lightning relaunches its follower processes.
-    if cold and is_primary_process() and any(
-            isinstance(value, np.ndarray) and not isinstance(value, np.memmap) and value.nbytes >= 65536
-            for dataset in [*module.train_datasets, *module.valid_datasets] for value in vars(dataset).values()):
-        print('Moving cached selectors out of JSON for lightweight reload (once).', flush=True)
-        _write_metadata(module, root, manifest, module.cache_signature)
     _LOADED_MODULES[root] = module
     module.cache_reused = True
     return module
 
 
-def _write_metadata(module, root, manifest, signature):
+def _write_metadata(module, root, manifest, signature, directory):
     metadata={'signature':signature, 'coordinate_convention_version': COORDINATE_CONVENTION_VERSION,
               'module':_encode({key:getattr(module,key) for key in MODULE_FIELDS}),
-              'training':[_dataset_metadata(ds,root) for ds in module.train_datasets],
-              'validation':_dataset_metadata(module.valid_dataset,root),
-              'additional_validation': [_dataset_metadata(ds, root) for ds in module.valid_datasets[1:]]}
+              'training':[_dataset_metadata(ds,root,directory) for ds in module.train_datasets],
+              'validation':_dataset_metadata(module.valid_dataset,root,directory),
+              'additional_validation': [_dataset_metadata(ds, root, directory) for ds in module.valid_datasets[1:]]}
     _intern_metadata(metadata)
+    metadata['stores'] = _store_paths(module.stores, lambda path: _relative(path, root))
     with tempfile.NamedTemporaryFile(mode='w',dir=root,suffix='.json.tmp',delete=False) as stream:
         json.dump(metadata,stream,allow_nan=False)
         temporary=Path(stream.name)
@@ -350,7 +320,7 @@ def _load_or_prepare_data_module(data_config, work_directory, reload=False, prep
             random.setstate(python_state)
             torch.random.set_rng_state(torch_state)
         _apply_runtime_settings(module, data_config)
-        _write_metadata(module, root, manifest, signature)
+        _write_metadata(module, root, manifest, signature, generation)
         module.cache_signature=signature
         module.cache_manifest=str(manifest)
         module.cache_reused=False

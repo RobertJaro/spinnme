@@ -28,12 +28,6 @@ def test_cli_help_and_version(capsys):
     assert "hinode/sp" in capsys.readouterr().out
 
 
-def test_replay_is_rejected():
-    configuration = resolve_config("generic/stokes_cube", input_path="test.fits", output="runs/test")
-    configuration["training"]["replay_config"] = {}
-    with pytest.raises(ValueError, match="Replay"):
-        resolve_config(configuration)
-
 
 def test_native_yaml_timestamp_and_bundled_instrument(tmp_path):
     from datetime import datetime

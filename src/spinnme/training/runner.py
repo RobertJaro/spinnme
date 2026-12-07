@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from importlib import metadata
 from pathlib import Path
 
+import numpy as np
 import torch
 from pytorch_lightning import Trainer
 from pytorch_lightning.callbacks import LambdaCallback, ModelCheckpoint
@@ -19,8 +20,8 @@ from pytorch_lightning.utilities import rank_zero_only
 
 from spinnme.data.cache import load_or_prepare_data_module
 from spinnme.distributed import is_primary_process
-from spinnme.train.me_spherical_module import MESphericalModule
-from spinnme.train.physics_regularization import build_spherical_collocation_domain, split_stokes_and_physics_config
+from spinnme.training.module import MESphericalModule
+from spinnme.training.physics_regularization import build_spherical_collocation_domain, split_stokes_and_physics_config
 
 TRAINER_OPTIONS = {
     'accelerator', 'devices', 'num_nodes', 'precision', 'limit_train_batches',
@@ -65,7 +66,7 @@ def _write_manifest(path, manifest):
 
 def _environment():
     versions = {}
-    for package in ('spinnme', 'torch', 'pytorch-lightning', 'numpy', 'astropy', 'sunpy', 'zarr'):
+    for package in ('spinnme', 'torch', 'pytorch-lightning', 'numpy', 'astropy', 'sunpy'):
         try:
             versions[package] = metadata.version(package)
         except metadata.PackageNotFoundError:
@@ -113,11 +114,52 @@ def _input_inventory(data_module):
         paths.update(row.get('source_paths', row.get('metadata', {}).get('source_paths', [])))
     return [{'path': value} for value in sorted(paths)]
 
-def run(config, resume=False, profile=False, reload=False):
+
+def resolve_hash_grid_time(model_config, datasets):
+    """Fill hash-grid time bounds and finest temporal resolution from the data.
+
+    Bounds span the earliest and latest training times (including raster
+    per-pixel offsets). The peak temporal resolution defaults to one cell per
+    cadence interval, so for a regular sequence every acquisition falls on a
+    time node of that level; with acquisitions at cell centres instead, the
+    alternating node pattern would be invisible to the data. Explicit settings
+    are kept. Resolved values are stored with the model so snapshots reproduce
+    the same normalization.
+    """
+    model_config = copy.deepcopy(model_config or {})
+    encoding = model_config.get('encoding_config') or {}
+    if str(encoding.get('type', '')).lower() != 'hash_grid':
+        return model_config
+    if callable(datasets):  # Read the training data only for hash grids.
+        datasets = datasets()
+    times, lower, upper = [], [], []
+    for dataset in datasets:
+        times.append(float(dataset.normalized_time))
+        start, end = getattr(dataset, 'physics_bounds', {}).get(
+            'normalized_time_range', (dataset.normalized_time, dataset.normalized_time))
+        lower.append(float(start))
+        upper.append(float(end))
+    if not times:
+        raise ValueError('hash_grid time bounds require at least one training dataset.')
+    unique = sorted(set(times))
+    cadence = float(np.median(np.diff(unique))) if len(unique) > 1 else 0.0
+    encoding = dict(encoding)
+    if 'time_bounds' not in encoding:
+        encoding['time_bounds'] = [min(lower), max(upper)]
+    if 'temporal_resolution' not in encoding:
+        span = encoding['time_bounds'][1] - encoding['time_bounds'][0]
+        steps = max(1, int(round(span / cadence))) if cadence > 0 else 2
+        encoding['temporal_resolution'] = [min(2, steps), steps]
+        encoding.setdefault('fine_temporal_resolution', min(4, steps))
+    model_config['encoding_config'] = encoding
+    return model_config
+
+def run(config, profile=False, reload=False):
     """Prepare data, train for a finite budget, and save ``inversion.pme``.
 
-    No run resumes implicitly. ``resume=True`` requires ``last.ckpt`` in the
-    output directory. Logging is disabled unless explicitly configured. Returns
+    A run whose output directory already holds ``last.ckpt`` continues from that
+    checkpoint; its scientific settings must match the saved ``resolved.yaml``.
+    Logging is disabled unless explicitly configured. Returns
     ``(module, data_module, trainer)`` for callers that need in-memory results.
     """
     from spinnme.configuration import config_hash, training_budget, write_config
@@ -128,16 +170,11 @@ def run(config, resume=False, profile=False, reload=False):
     output = Path(config.get('path', config.get('output', 'results'))).expanduser()
     work = Path(config.get('work_path', output / 'cache')).expanduser()
     training = copy.deepcopy(config.get('training', {}))
-    if 'replay_config' in training:
-        raise ValueError('Replay sampling was removed; use opt-in polarization oversampling.')
     epochs, max_steps = training_budget(training)
     training.pop('epochs', None)
     training.pop('max_steps', None)
-    if (output / 'inversion.pme').exists() and not resume:
-        raise FileExistsError(f'{output}/inversion.pme exists; choose a fresh output or resume explicitly.')
     checkpoint_path = output / 'last.ckpt'
-    if resume and not checkpoint_path.is_file():
-        raise FileNotFoundError(f'Cannot resume: {checkpoint_path} does not exist.')
+    resume = checkpoint_path.is_file()
     if resume:
         _resume_configuration(config, output / 'resolved.yaml')
     output.mkdir(parents=True, exist_ok=True)
@@ -147,7 +184,7 @@ def run(config, resume=False, profile=False, reload=False):
     manifest = {'schema_version': 1, 'status': 'preparing',
                 'started_utc': datetime.now(UTC).isoformat(),
                 'config_hash': config_hash(config),
-                'budget': {'epochs': epochs, 'max_steps': max_steps}, 'resume': bool(resume),
+                'budget': {'epochs': epochs, 'max_steps': max_steps}, 'resume': resume,
                 'environment': _environment() if primary else None, 'inputs': []}
     _write_manifest(manifest_path, manifest)
     if primary:
@@ -174,7 +211,7 @@ def run(config, resume=False, profile=False, reload=False):
                 physics_config.get('radius_range_Rs'))
         module = MESphericalModule(
             image_shape=data_module.image_shape, wavelength_config=data_module.wavelength_config,
-            model_config=copy.deepcopy(config.get('model', {})),
+            model_config=resolve_hash_grid_time(config.get('model', {}), lambda: data_module.train_datasets),
             instrument_config=copy.deepcopy(config.get('instrument', [])),
             normalization_config=copy.deepcopy(config.get('normalization', {})),
             stokes_loss_config=copy.deepcopy(config.get('stokes_loss', {})),
@@ -190,7 +227,7 @@ def run(config, resume=False, profile=False, reload=False):
                      LambdaCallback(on_validation_epoch_end=persist)]
         profiler = None
         if profile:
-            from spinnme.train.diagnostics import training_diagnostics
+            from spinnme.training.diagnostics import training_diagnostics
             profiler, monitor = training_diagnostics(str(output / 'profiling'))
             callbacks.append(monitor)
         options = {'accelerator': 'auto', 'devices': 'auto', 'num_sanity_val_steps': 0,

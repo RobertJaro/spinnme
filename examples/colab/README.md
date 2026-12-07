@@ -12,6 +12,6 @@ Run cells from top to bottom. Select a GPU runtime if available; device selectio
 
 Alternatively upload a downloaded `.ipynb` through Colab's File menu. HMI needs your registered JSOC email. Hinode accepts calibrated spectra, not Level-2 magnetic maps; slit assembly happens automatically during inversion. Verify PHI release-specific WCS and wavelength metadata.
 
-Files under `/content` are temporary. Download results before ending the runtime. Keep inputs/calibration separately for resume. Use a fresh workspace when changing the data/crop and a fresh run name when changing the scientific setup. The trial budgets do not establish convergence.
+Files under `/content` are temporary. Download results before ending the runtime. Keep inputs/calibration separately to continue a run. Use a fresh workspace when changing the data/crop and a fresh run name when changing the scientific setup. The trial budgets do not establish convergence.
 
 See the [notebook guide](https://spinnme.readthedocs.io/en/stable/colab.html) for requirements and downloads. Notebooks reuse an existing installation and contain no saved outputs or credentials. A fresh runtime needs an installable SPINNME release; before publication, install your checkout into the runtime first.

@@ -81,7 +81,7 @@ Every dataset supplies `type`, `data_path` and `instrument_id`. Supported public
 | `mu_limit`, `pixel_mask` | Restrict the spatial samples used |
 | `stokes_normalization` | Divide observed intensity and polarization by this positive scale |
 | `loss_weight` | Relative per-profile loss weight for this dataset |
-| `polarization_filter` | Optional polarized-profile selection; see the [oversampling recipe](training_options.md#oversample-polarized-profiles) |
+| `polarization_filter` | Optional polarized-profile selection; only the selected profiles of that entry are trained on |
 
 `instrument_id` connects a dataset to its forward model. Acquisitions sharing an ID must use the same line center, wavelength count and Stokes normalization; their wavelength positions may differ. Distinct instrument IDs may have different spectral layouts. `line_id` identifies the atomic line and controls whether line atmosphere parameters are shared.
 
